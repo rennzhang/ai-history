@@ -1,0 +1,56 @@
+---
+source: tests/snapshots.rs
+expression: "help_output(&[\"resume\", \"--help\"])"
+---
+Resume an agent session
+
+Usage:
+  ai-history resume [OPTIONS] [SESSION] [-- EXTRA_ARGS...]
+
+If SESSION is omitted, ai-history reads it from piped stdin (first line); if stdin is
+a terminal or empty, ai-history resumes the latest session matching -q and other filters.
+Use - as SESSION to read it from stdin explicitly. An empty SESSION is an error.
+
+Arguments after -- are passed directly to the agent command.
+
+The only command that launches an agent process; other commands are read-only.
+
+Options:
+  --print                 Print the resolved resume command instead of running it.
+                          This is the preview/dry-run equivalent of `resume` (the
+                          command has no other side effect than starting the agent).
+
+Interactive mode:
+  -i, --interactive       Select session via fuzzy finder then resume it
+  -o, --fields <FIELDS>   Display fields in interactive mode (default: agent,project,modified_at,title)
+  -s <CMD>                Selector command (default: $AI_HISTORY_SELECTOR or fzf)
+  --ltsv                  Use LTSV format for interactive selector display
+  --no-preview            Disable transcript preview
+  ctrl-s (fzf only)       Toggle preview search: highlight + scroll to match / reset
+
+Examples:
+  ai-history resume                   # resume latest matching session
+  ai-history resume --print           # print the resolved resume command
+  ai-history resume a1b2c3d4          # resume by ID
+  ai-history resume -i                # interactive selection
+  ai-history resume -- --dry-run      # pass extra args to agent
+
+Global options:
+  -a, --all / -A          All sessions (default: cwd; -A adds configured remotes)
+  --agent <NAME>          Filter by agent name (e.g. claude, codex, gemini)
+  --project <NAME>        Filter by project name
+  --title <REGEX>         Filter by session title (case-insensitive regex)
+  -d, --dir <PATH>        Filter by working directory (default: current directory)
+  -q, --query <REGEX>     Search messages and tool input/output (regex, case-insensitive)
+  --all-words             Require every query word to appear (any order)
+  -p / --raw-search       Only prompts / raw session bytes (use with -q)
+  -n, --scan N            Max session files to scan (NOT the row count; 0 = no limit)
+  -i, --interactive       Interactive mode via fuzzy finder (fzf/sk)
+  --since / --until <SPEC>  Time range ("2026-03-20", "3d", "1w", "2m")
+  --running               Show only currently running sessions
+  --no-archived           Hide sessions the agent has archived (Codex)
+  --subagents             Include subagent sessions
+  --remote <NAME>         Include sessions from remote host (see ~/.ai-historyrc)
+  --no-color, --no-pager, --debug    Output and diagnostic switches
+
+Run `ai-history --help` for all global options, output formats and exit codes.

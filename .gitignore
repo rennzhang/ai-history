@@ -1,0 +1,9 @@
+/target/
+/dist/
+/completions/
+/man/
+/Makefile.local
+*.snap.new
+.DS_Store
+.env
+.env.*

@@ -1,0 +1,43 @@
+---
+source: tests/snapshots.rs
+expression: "help_output(&[\"agents\", \"--help\"])"
+---
+List the supported agents with their session counts
+
+Usage:
+  ai-history agents [OPTIONS]
+
+One row per configured agent (built-in and ~/.ai-historyrc), including agents with
+zero sessions: session count, latest activity, file patterns and capabilities.
+
+Options:
+  --table                 Output as aligned table
+  --tsv                   Output as TSV (agent, sessions, latest; +remote when remote)
+  --ltsv                  Output as LTSV (Labeled TSV)
+  --json                  Output as JSON Lines
+  --format <FORMAT>       Output format: json, table, tsv, ltsv, pretty
+
+Default output (when no format flag is given):
+  Per-agent blocks with patterns and capabilities, auto-pager on TTY; plain TSV when piped
+
+Examples:
+  ai-history agents
+  ai-history agents --json
+  ai-history agents -a --table
+  ai-history agents --tsv | column -t -s$'	'
+
+Global options:
+  -a, --all               Show all agents (disable default cwd filtering)
+  -A                      Show all agents including all configured remotes
+  --agent <NAME>          Filter by agent name (e.g. claude, codex, gemini)
+  -n, --scan N            Max session files to scan (NOT the row count; 0 = no limit)
+  --remote <NAME>         Include sessions from remote host (requires ai-history on remote; see ~/.ai-historyrc [remotes.*])
+  --since <SPEC>          Show sessions newer than (e.g. "2026-03-20", "3d", "1w", "2m" = ~60 days)
+  --until <SPEC>          Show sessions older than (e.g. "2026-03-20", "3d", "1w", "2m" = ~60 days)
+  --subagents             Include subagent sessions (spawned by another session)
+
+Display options:
+  --color                 Force colored output (even through pipes)
+  --no-color              Disable colored output
+  --no-pager              Disable automatic pager
+  --debug                 Show debug info (glob expansion, scan counts, timing) on stderr

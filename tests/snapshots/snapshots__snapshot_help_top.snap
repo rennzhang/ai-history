@@ -1,0 +1,64 @@
+---
+source: tests/snapshots.rs
+expression: "help_output(&[\"--help\"])"
+---
+Search, inspect, and resume coding-agent sessions from one CLI
+(read-only except `resume`). Defaults to the current directory; use -a for all.
+
+Usage:
+  ai-history <COMMAND> [OPTIONS]
+  ai-history get <SESSION> --turns 5 --md
+  ai-history list -a -q "auth" -o id,project,modified_at
+
+Commands:
+  list                List sessions (filter sessions with -q)
+  search              Show matching passages (messages and tool input/output)
+  get                 Read one session transcript or its metadata
+  projects            List known projects
+  agents              List supported agents with session counts
+  memory              List agent memory and instruction files
+  resume              Resume a session (the only command that starts an agent)
+  doctor              Check session roots, counts and dependencies
+  smoke               Run a real list-sessions + read-one-session round trip
+  completion          Shell completion script
+  man                 Man page
+
+Output:
+  --format <FORMAT>       json, table, tsv, ltsv, md, pretty (per command; see
+                          `<COMMAND> --help` for the subset it can print)
+  --json/--table/--tsv/--ltsv    Legacy per-command format flags
+  Machine mode stdout is JSON; failures print an `ok:false` envelope there.
+  Exit codes: 0 ok, 1 error, 2 param, 3 not found, 4 permission, 5 conflict.
+
+Global options:
+  -a, --all / -A          All sessions (default: cwd; -A adds configured remotes)
+  --agent <NAME>          Filter by agent name (e.g. claude, codex, gemini)
+  --project <NAME>        Filter by project name
+  --title <REGEX>         Filter by session title (case-insensitive regex)
+  -d, --dir <PATH>        Filter by working directory (default: current directory)
+  -q, --query <REGEX>     Search messages and tool input/output (regex, case-insensitive)
+  --all-words             Require every query word to appear (any order)
+  -p / --raw-search       Only prompts / raw session bytes (use with -q)
+  -n, --scan N            Max session files to scan (NOT the row count; 0 = no limit)
+  -i, --interactive       Interactive mode via fuzzy finder (fzf/sk)
+  -s <CMD>                Override fuzzy selector (default: $AI_HISTORY_SELECTOR or fzf)
+  --no-preview            Disable preview in interactive mode
+  --interactive-display <FIELDS>  Display columns in the fuzzy finder (list -i / get -i)
+  --running               Show only currently running sessions (Claude, Codex, Copilot, Grok)
+  --no-archived           Hide sessions the agent has archived (Codex)
+  --subagents             Include subagent sessions (spawned by another session)
+  --remote <NAME>         Include sessions from remote host (see ~/.ai-historyrc [remotes.*])
+  --since <SPEC>          Show sessions newer than (e.g. "2026-03-20", "3d", "1w", "2m")
+  --until <SPEC>          Show sessions older than (e.g. "2026-03-20", "3d", "1w", "2m")
+  --color / --no-color    Force / disable colored output
+  --no-pager / --debug    Disable pager / show debug info on stderr
+  -h, --help / -V, --version    This help / the version
+
+Examples:
+  ai-history list                     # latest sessions for the current directory
+  ai-history list -a -q "auth"        # search across all known sessions
+  ai-history get -a --tail 20 --md    # last 20 messages of the newest session
+  ai-history doctor --format json     # check session roots and dependencies
+
+Configuration:
+  ~/.ai-historyrc (TOML) — optional config file for agent customization and remote hosts.

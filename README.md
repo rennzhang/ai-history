@@ -1,0 +1,55 @@
+# AI History
+
+Find a decision in a past coding session, read the turns around it, and pick up where you left off. AI History reads existing agent files in place. Local searches need no indexing service or account.
+
+```sh
+ai-history list --since 2w --limit 10
+ai-history search "retry budget" --max-matches 5
+ai-history get SESSION_ID --outline --turns 10
+ai-history get SESSION_ID --turn 3 --md
+```
+
+Run these commands in your project. Replace `SESSION_ID` with an ID from the list. Use `-a` on list or search to include other projects. For a search result, copy its position into `ai-history get SESSION_ID --at POSITION -C 3`.
+
+## Install
+
+From a source checkout with a native Rust toolchain, a C compiler and Bash, run these commands at the repository root.
+
+```sh
+bash scripts/release.sh
+bash scripts/install.sh --from-dir dist
+export PATH="$HOME/.local/bin:$PATH"
+ai-history --version
+ai-history doctor --format json
+```
+
+To install a published build, run `bash scripts/install.sh --version vX.Y.Z` with an available release tag. The installer checks the SHA-256 digest before running the downloaded file. It keeps versioned executables in `~/.ai-history/bin` and links `~/.local/bin/ai-history` to the active version. Install a previous tag to roll back. Existing session files and `~/.ai-historyrc` stay in place. To build without installing, run `cargo build --release --locked`.
+
+## How to read a long session
+
+- Start with `get SESSION_ID --outline`. Each line includes a turn number and previews of the question and answer. A turn begins with a user message.
+- Read a range with `get SESSION_ID --from-turn 4 --to-turn 6 --md`. Add `--full` only when you need the complete text of the selected turns.
+- For scripts, use `--json`. List, search and transcript results are JSON Lines. A record with `type: "diagnostic"` describes omitted output and how to retrieve it. A single message can exceed `--budget`. Check `budget_exceeded` before forwarding results.
+- Search covers user and assistant messages by default. Use `--kind tool-input,tool-output` only when needed. Tool records may contain credentials or private content.
+
+## Agents and privacy
+
+Run `ai-history agents` to see the providers detected locally. Parsers include Claude Code, Codex, Gemini CLI, Cursor, GitHub Copilot CLI, Antigravity CLI, Grok CLI, OpenCode and OMP. Available metadata varies by provider. Codex Desktop histories may span several files. Missing segments can limit what is recoverable.
+
+Search reads session files directly by default. The optional `search --index` mode stores conversation text in a local SQLite cache at `~/.ai-history/fts.db`. Treat that file as private. The installer leaves this cache untouched.
+
+Inspect a resume command with `ai-history resume SESSION_ID --print`. Running `resume` without that flag starts an agent. Remote sources require separate configuration. Review excerpts before sharing them. A local search does not make the returned content safe to publish.
+
+The optional [AI History skill](skills/ai-history/SKILL.md) teaches an agent how to choose a window and verify a result. Copy the `skills/ai-history` folder into your agent’s skills directory. The skill uses the installed CLI.
+
+## Development
+
+```sh
+cargo test --locked
+bash scripts/release.sh
+bash scripts/test-install.sh
+```
+
+Run `scripts/release.sh` on each target host to produce a native binary and its checksum. The script packages files locally. For a release, collect the platform binaries and corresponding checksum lines into one `SHA256SUMS` file. Supported packaging targets are macOS and Linux on arm64 and amd64. `smoke` is a stricter integration check requiring multi-turn Codex and OMP samples. Use `doctor` for a general installation check.
+
+AI History is a fork of [nihen/ah](https://github.com/nihen/ah) v0.6.0. See [provenance and command reference](UPSTREAM.md) and the original [MIT license](LICENSE).

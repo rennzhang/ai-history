@@ -1,0 +1,17 @@
+---
+source: tests/snapshots.rs
+expression: "help_output(&[\"completion\", \"--help\"])"
+---
+Generate shell completion script
+
+Usage:
+  ai-history completion <SHELL>
+
+Supported shells:
+  bash, zsh, fish, elvish, powershell
+
+Setup:
+  zsh:  mkdir -p ~/.zfunc && ai-history completion zsh > ~/.zfunc/_ai-history
+        # Add to .zshrc: fpath=(~/.zfunc $fpath); autoload -Uz compinit && compinit
+  bash: ai-history completion bash > ~/.local/share/bash-completion/completions/ai-history
+  fish: ai-history completion fish > ~/.config/fish/completions/ai-history.fish
