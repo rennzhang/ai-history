@@ -13,6 +13,21 @@ Run these commands in your project. Replace `SESSION_ID` with an ID from the lis
 
 ## Install
 
+Prebuilt binaries are available for macOS and Linux on arm64 and x86-64. You need Git, Bash and curl. No Rust toolchain or agent framework is required.
+
+```sh
+git clone --depth 1 --branch v0.6.2 https://github.com/rennzhang/ai-history.git
+cd ai-history
+bash scripts/install.sh --version v0.6.2
+export PATH="$HOME/.local/bin:$PATH"
+ai-history --version
+ai-history doctor --format json
+```
+
+For upgrades, run `bash scripts/install.sh --version vX.Y.Z` from that checkout with a tag from [Releases](https://github.com/rennzhang/ai-history/releases). The installer checks the SHA-256 digest before running the downloaded file. It keeps versioned executables in `~/.ai-history/bin` and links `~/.local/bin/ai-history` to the active version. Install a previous tag to roll back. Existing session files and `~/.ai-historyrc` stay in place.
+
+### Build from source
+
 From a source checkout with a native Rust toolchain, a C compiler and Bash, run these commands at the repository root.
 
 ```sh
@@ -23,7 +38,7 @@ ai-history --version
 ai-history doctor --format json
 ```
 
-To install a published build, run `bash scripts/install.sh --version vX.Y.Z` with an available release tag. The installer checks the SHA-256 digest before running the downloaded file. It keeps versioned executables in `~/.ai-history/bin` and links `~/.local/bin/ai-history` to the active version. Install a previous tag to roll back. Existing session files and `~/.ai-historyrc` stay in place. To build without installing, run `cargo build --release --locked`.
+To build without installing, run `cargo build --release --locked`. Keep development builds separate if you already installed a release of the same version. The installer rejects a different executable under an existing version.
 
 ## How to read a long session
 
