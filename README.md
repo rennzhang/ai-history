@@ -1,6 +1,10 @@
 # AI History
 
-Find a decision in a past coding session, read the turns around it, and pick up where you left off. AI History reads existing agent files in place. Local searches need no indexing service or account.
+Find a decision in a past coding session, read the turns around it, and pick up where you left off. AI History searches your local session files directly.
+
+AI History is an independently maintained fork of [Agent History (`ah`) v0.6.0](https://github.com/nihen/ah/tree/v0.6.0). Thanks to [Masahiro Chiba (@nihen)](https://github.com/nihen) and the `ah` contributors for making it possible to search, read and resume sessions across coding agents from a single CLI.
+
+This fork focuses on long conversations. You can skim an outline of the questions and answers, then open just the few turns that explain a decision. It also reads linked Codex Desktop session files together and adds support for OMP.
 
 ```sh
 ai-history list --since 2w --limit 10
@@ -67,4 +71,4 @@ bash scripts/test-install.sh
 
 Run `scripts/release.sh` on each target host to produce a native binary and its checksum. The script packages files locally. For a release, collect the platform binaries and corresponding checksum lines into one `SHA256SUMS` file. Supported packaging targets are macOS and Linux on arm64 and amd64. `smoke` is a stricter integration check requiring multi-turn Codex and OMP samples. Use `doctor` for a general installation check.
 
-AI History is a fork of [nihen/ah](https://github.com/nihen/ah) v0.6.0. See [provenance and command reference](UPSTREAM.md) and the original [MIT license](LICENSE).
+See the [upstream history and command reference](UPSTREAM.md) and the original [MIT license](LICENSE).
