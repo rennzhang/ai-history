@@ -1,5 +1,8 @@
 //! Memory and instruction file listing and search (shared by `ai-history memory`).
 
+mod files;
+pub(crate) use files::{MAX_MEMORY_FILE_BYTES, read_instruction_config};
+
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -20,6 +23,7 @@ use crate::resolver;
 /// A collected memory/instruction entry before field resolution.
 struct MemoryEntry {
     path: PathBuf,
+    source: PathBuf,
     mtime: SystemTime,
     ctime: SystemTime,
     size: u64,
@@ -190,395 +194,64 @@ fn memory_plugins() -> Vec<&'static dyn AgentPlugin> {
         .collect()
 }
 
-/// Read one memory/instruction file into an entry. Empty files are skipped.
-fn read_entry(
-    path: PathBuf,
-    agent: &'static str,
-    project: &str,
-    kind: MemoryKind,
-) -> Option<MemoryEntry> {
-    let content = fs::read_to_string(&path).ok()?;
-    if content.trim().is_empty() {
-        return None;
-    }
-    let (mtime, ctime, size) = file_meta(&path);
-    let file_name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_default();
-    let stem = path
-        .file_stem()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_default();
-    let non_empty = |s: String, fallback: String| if s.is_empty() { fallback } else { s };
-
-    let (memory_type, name, description, body) = match kind {
-        MemoryKind::Instruction => ("instruction".to_string(), file_name, String::new(), content),
-        MemoryKind::Rule => {
-            let (fm, body) = parse_frontmatter(&content);
-            ("rule".to_string(), file_name, fm.description, body)
-        }
-        MemoryKind::Memory => {
-            let (fm, body) = parse_frontmatter(&content);
-            (
-                non_empty(fm.memory_type, "memory".to_string()),
-                non_empty(fm.name, stem),
-                fm.description,
-                body,
-            )
-        }
-        MemoryKind::Skill => {
-            let (fm, body) = parse_frontmatter(&content);
-            let dir_name = path
-                .parent()
-                .and_then(|p| p.file_name())
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or(stem);
-            (
-                "skill".to_string(),
-                non_empty(fm.name, dir_name),
-                fm.description,
-                body,
-            )
-        }
-    };
-
-    Some(MemoryEntry {
-        path,
-        mtime,
-        ctime,
-        size,
-        agent,
-        project: project.to_string(),
-        memory_type,
-        name,
-        description,
-        body,
-    })
+/// The preview must use the checked target, even if a project link changes.
+pub(crate) struct MemoryRecord {
+    pub fields: BTreeMap<MemoryField, String>,
+    pub source: PathBuf,
 }
 
-/// Expand memory sources into entries. Skills are listed only on request
-/// (`-t skill`), since installed skills can far outnumber memory files.
-fn expand_sources(
-    sources: Vec<MemorySource>,
-    agent: &'static str,
-    project: &str,
-    with_skills: bool,
-) -> Vec<MemoryEntry> {
-    let mut entries = Vec::new();
-    for source in sources {
-        if source.kind == MemoryKind::Skill && !with_skills {
-            continue;
-        }
-        let mut paths = glob_files(&source.pattern());
-        paths.sort();
-        entries.extend(
-            paths
-                .into_iter()
-                .filter_map(|p| read_entry(p, agent, project, source.kind)),
-        );
-    }
-    entries
-}
-
-/// Deepest directory level a recursive (`**`) memory pattern descends to.
-const RECURSIVE_GLOB_MAX_DEPTH: usize = 16;
-
-/// Files matching `pattern`. The `glob` crate follows directory symlinks
-/// without cycle detection, so recursive patterns are walked here instead,
-/// skipping directories already visited (by canonical path).
-fn glob_files(pattern: &str) -> Vec<PathBuf> {
-    // `.` components are no-ops; drop them so they do not defeat matching.
-    // `..` depends on symlinks and is left to the glob crate.
-    let normalized: String = pattern
-        .split('/')
-        .filter(|c| *c != ".")
-        .collect::<Vec<_>>()
-        .join("/");
-    let pattern = normalized.as_str();
-    if !pattern.contains("**") || pattern.split('/').any(|c| c == "..") {
-        return glob::glob(pattern)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter(|p| p.is_file())
-            .collect();
-    }
-    let Ok(matcher) = glob::Pattern::new(pattern) else {
-        return Vec::new();
-    };
-    let options = glob::MatchOptions {
-        require_literal_separator: true,
-        ..glob::MatchOptions::new()
-    };
-    // Walk from the literal directory prefix (up to the first wildcard).
-    let wildcard = first_wildcard(pattern);
-    let root = match pattern[..wildcard].rfind('/') {
-        Some(0) => PathBuf::from("/"),
-        Some(i) => PathBuf::from(unescape_glob(&pattern[..i])),
-        None => return Vec::new(),
-    };
-    let mut files = Vec::new();
-    // Each entry carries the canonical directories on its own path from the
-    // root, so only a symlink back into that chain (a cycle) is cut; the same
-    // directory reached along another path is still walked there.
-    let mut stack: Vec<(PathBuf, Vec<PathBuf>)> = vec![(root, Vec::new())];
-    while let Some((dir, mut chain)) = stack.pop() {
-        let Ok(canonical) = fs::canonicalize(&dir) else {
-            continue;
+impl MemoryEntry {
+    fn record(
+        &self,
+        args: &MemoryResolvedArgs,
+        home: &Path,
+        matched_snippet: &str,
+    ) -> BTreeMap<MemoryField, String> {
+        let resolve = |field: &MemoryField| -> String {
+            match field {
+                MemoryField::Agent => self.agent.to_string(),
+                MemoryField::Project => self.project.clone(),
+                MemoryField::Type => self.memory_type.clone(),
+                MemoryField::Name => self.name.clone(),
+                MemoryField::Description => self.description.clone(),
+                MemoryField::ModifiedAt => format_mtime(self.mtime),
+                MemoryField::CreatedAt => format_mtime(self.ctime),
+                MemoryField::Size => self.size.to_string(),
+                MemoryField::Lines => self.body.lines().count().to_string(),
+                MemoryField::FileName => self
+                    .path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_default(),
+                MemoryField::Path => self
+                    .path
+                    .strip_prefix(home)
+                    .map(|rel| format!("~/{}", rel.display()))
+                    .unwrap_or_else(|_| self.path.display().to_string()),
+                MemoryField::Body => self.body.clone(),
+                MemoryField::Matched => matched_snippet.to_owned(),
+            }
         };
-        if chain.contains(&canonical) {
-            continue;
+
+        let mut record = BTreeMap::new();
+        for field in &args.fields {
+            record.insert(*field, resolve(field));
         }
-        chain.push(canonical);
-        let Ok(entries) = fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                if chain.len() <= RECURSIVE_GLOB_MAX_DEPTH {
-                    stack.push((path, chain.clone()));
-                }
-            } else if path.is_file() && matcher.matches_path_with(&path, options) {
-                files.push(path);
-            }
-        }
+
+        // Ensure sort field is present
+        record
+            .entry(args.sort_field)
+            .or_insert_with(|| resolve(&args.sort_field));
+        record
     }
-    files
-}
-
-/// Byte offset of the first wildcard in `pattern`, skipping characters
-/// escaped by `glob::Pattern::escape` (`[*]`, `[?]`, `[[]`, `[]]`).
-fn first_wildcard(pattern: &str) -> usize {
-    let bytes = pattern.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'*' | b'?' => return i,
-            b'[' if i + 2 < bytes.len()
-                && bytes[i + 2] == b']'
-                && matches!(bytes[i + 1], b'*' | b'?' | b'[' | b']') =>
-            {
-                i += 3;
-            }
-            b'[' => return i,
-            _ => i += 1,
-        }
-    }
-    bytes.len()
-}
-
-/// Undo `glob::Pattern::escape` (`[*]` → `*`) on a literal pattern prefix.
-fn unescape_glob(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut rest = s;
-    while let Some(i) = rest.find('[') {
-        out.push_str(&rest[..i]);
-        let tail = &rest[i..];
-        match tail.char_indices().nth(2) {
-            Some((end, ']')) => {
-                out.push_str(&tail[1..end]);
-                rest = &tail[end + 1..];
-            }
-            _ => {
-                out.push('[');
-                rest = &tail[1..];
-            }
-        }
-    }
-    out.push_str(rest);
-    out
-}
-
-/// Project-level memory and instruction files in one directory.
-fn collect_project_files(
-    dir: &Path,
-    plugins: &[&'static dyn AgentPlugin],
-    with_skills: bool,
-) -> Vec<MemoryEntry> {
-    let project = dir
-        .file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_default();
-    let mut entries = expand_sources(
-        shared_project_sources(dir),
-        SHARED_AGENT,
-        &project,
-        with_skills,
-    );
-    for plugin in plugins {
-        entries.extend(expand_sources(
-            plugin.project_memory_sources(dir),
-            plugin.id(),
-            &project,
-            with_skills,
-        ));
-    }
-    entries
-}
-
-/// Where a file sits: its canonical parent directory plus its own name.
-/// Aliases of the directory (a symlinked home) compare equal; a file that
-/// is itself a symlink keeps its own location.
-fn location_key(path: &Path) -> PathBuf {
-    match (path.parent().map(fs::canonicalize), path.file_name()) {
-        (Some(Ok(dir)), Some(name)) => dir.join(name),
-        _ => path.to_path_buf(),
-    }
-}
-
-/// Directories whose project files apply to `cwd`: inside a git repository,
-/// every level from `cwd` up to the repository root (agents load
-/// instructions from each of them); otherwise `cwd` alone.
-fn current_project_dirs(cwd: &str) -> Vec<PathBuf> {
-    let dir = PathBuf::from(cwd);
-    match dir.ancestors().position(|d| d.join(".git").exists()) {
-        // Every level from the directory up to the repository root.
-        Some(root) => dir
-            .ancestors()
-            .take(root + 1)
-            .map(Path::to_path_buf)
-            .collect(),
-        None => vec![dir],
-    }
-}
-
-/// Collect known project cwds from session files (for -a mode).
-/// `--no-archived` hides sessions, not the projects they reveal.
-fn collect_known_project_cwds() -> Vec<String> {
-    let home = canonical_home();
-    let files = collector::collect_project_files(0);
-    let resolve_fields = vec![Field::Cwd];
-
-    let cwds: HashSet<String> = files
-        .par_iter()
-        .filter_map(|(path, mtime)| {
-            let plugin = agents::find_plugin_for_path(path);
-            let fields = resolver::resolve_fields(
-                path,
-                plugin,
-                *mtime,
-                &home,
-                &resolve_fields,
-                &Default::default(),
-            );
-            fields.get(&Field::Cwd).filter(|v| !v.is_empty()).cloned()
-        })
-        .collect();
-
-    cwds.into_iter().collect()
 }
 
 /// Build memory records for output.
-pub fn build_memory_records(
+pub(crate) fn build_memory_records(
     args: &MemoryResolvedArgs,
     filter: &FilterArgs,
-) -> Result<Vec<BTreeMap<MemoryField, String>>, String> {
-    let cwd = if let Some(ref d) = filter.dir {
-        FilterArgs::resolve_dir(d)
-    } else {
-        std::env::current_dir()
-            .ok()
-            .and_then(|p| fs::canonicalize(&p).ok())
-            .map(|p| p.to_string_lossy().to_string())
-            .unwrap_or_default()
-    };
-
-    let home = canonical_home();
-    let plugins = memory_plugins();
-    let with_skills = args.memory_type.as_deref() == Some("skill");
-
-    // Collect all entries
-    let mut entries: Vec<MemoryEntry> = Vec::new();
-
-    // 1. Memory the agents keep per project (e.g. Claude auto memory). Agents
-    //    key it by the directory they started in, which may be any level up
-    //    to the repository root.
-    let current_dirs = current_project_dirs(&cwd);
-    let cwd_filter: Option<Vec<String>> = (!filter.all).then(|| {
-        current_dirs
-            .iter()
-            .map(|d| d.to_string_lossy().to_string())
-            .collect()
-    });
-    for plugin in &plugins {
-        for file in plugin.agent_memory_files(&home, cwd_filter.as_deref()) {
-            entries.extend(read_entry(
-                file.path,
-                plugin.id(),
-                &file.project,
-                MemoryKind::Memory,
-            ));
-        }
-    }
-
-    // 2. Global files, collected first so that project scans can skip them
-    let mut global_entries = Vec::new();
-    for plugin in &plugins {
-        global_entries.extend(expand_sources(
-            plugin.global_memory_sources(&home),
-            plugin.id(),
-            GLOBAL_PROJECT,
-            with_skills,
-        ));
-    }
-    global_entries.extend(expand_sources(
-        shared_global_sources(&home),
-        SHARED_AGENT,
-        GLOBAL_PROJECT,
-        with_skills,
-    ));
-    // A project scan of the home directory itself reaches global files
-    // (e.g. `~/.claude/CLAUDE.md` as `<dir>/.claude/CLAUDE.md`); those stay
-    // global. Global files are keyed by their resolved directory and own
-    // name (so a symlinked home still matches), project files by the
-    // resolved project directory plus their path inside it (so symlinks
-    // inside the project keep their project attribution).
-    let global_paths: HashSet<(PathBuf, &'static str)> = global_entries
-        .iter()
-        .map(|e| (location_key(&e.path), e.agent))
-        .collect();
-
-    // 3. Project files (listed before global ones, see dedup below)
-    let project_dirs: Vec<PathBuf> = if filter.all {
-        // Scan known project cwds and their repository roots (sorted so
-        // duplicate resolution is stable)
-        let mut cwds = collect_known_project_cwds();
-        cwds.sort_unstable();
-        let mut seen = HashSet::new();
-        cwds.iter()
-            .filter_map(|dir| fs::canonicalize(dir).ok()) // skip non-existent dirs
-            .flat_map(|dir| current_project_dirs(&dir.to_string_lossy()))
-            // Only collect from dirs under home
-            .filter(|c| c.starts_with(&home) && c.is_dir())
-            .filter(|c| seen.insert(c.clone()))
-            .collect()
-    } else {
-        current_dirs
-    };
-    let project_entries: Vec<Vec<MemoryEntry>> = project_dirs
-        .par_iter()
-        .map(|dir| {
-            // Only the project directory itself is resolved: a symlinked
-            // directory inside the project (e.g. `.claude/rules` shared with
-            // `~/.claude/rules`) keeps its files attributed to the project.
-            let root = fs::canonicalize(dir).unwrap_or_else(|_| dir.clone());
-            collect_project_files(dir, &plugins, with_skills)
-                .into_iter()
-                .filter(|e| {
-                    let key = match e.path.strip_prefix(dir) {
-                        Ok(rel) => root.join(rel),
-                        Err(_) => location_key(&e.path),
-                    };
-                    !global_paths.contains(&(key, e.agent))
-                })
-                .collect()
-        })
-        .collect();
-    entries.extend(project_entries.into_iter().flatten());
-    entries.extend(global_entries);
-
+) -> Result<Vec<MemoryRecord>, String> {
+    let entries = files::collect_entries(filter, args.memory_type.as_deref() == Some("skill"));
     if entries.is_empty() {
         return Err("No memory files found.".to_string());
     }
@@ -595,7 +268,6 @@ pub fn build_memory_records(
         .transpose()?;
 
     let home = canonical_home();
-    let home_str = home.to_string_lossy().to_string();
 
     // The same file can be reached twice for one agent (e.g. through a
     // symlinked project path). After filtering, keep the first occurrence
@@ -603,42 +275,26 @@ pub fn build_memory_records(
     // ~/.codex/AGENTS.md -> ~/AGENTS.md) stays listed once per agent.
     let mut seen_paths = HashSet::new();
 
-    let mut records: Vec<BTreeMap<MemoryField, String>> = entries
+    let mut records: Vec<MemoryRecord> = entries
         .into_iter()
         .filter_map(|entry| {
-            // Agent filter
-            // Shared files (project AGENTS.md) are read by several agents,
-            // so they match any agent filter.
-            if let Some(ref agent_filter) = filter.agent {
-                if entry.agent != *agent_filter && entry.agent != SHARED_AGENT {
-                    return None;
-                }
+            // Shared files (project AGENTS.md) match any agent filter.
+            if let Some(ref agent_filter) = filter.agent
+                && entry.agent != *agent_filter
+                && entry.agent != SHARED_AGENT
+            {
+                return None;
             }
 
-            // Time range filter
-            if let Some(ref since) = since {
-                if &entry.mtime < since {
-                    return None;
-                }
-            }
-            if let Some(ref until) = until {
-                if &entry.mtime > until {
-                    return None;
-                }
-            }
-
-            // Project filter
-            if let Some(ref project_filter) = filter.project {
-                if entry.project != *project_filter {
-                    return None;
-                }
-            }
-
-            // --type filter
-            if let Some(ref t) = args.memory_type {
-                if entry.memory_type != *t {
-                    return None;
-                }
+            if since.is_some_and(|start| entry.mtime < start)
+                || until.is_some_and(|end| entry.mtime > end)
+                || filter.project.as_ref().is_some_and(|p| p != &entry.project)
+                || args
+                    .memory_type
+                    .as_ref()
+                    .is_some_and(|t| t != &entry.memory_type)
+            {
+                return None;
             }
 
             // Query filter
@@ -666,49 +322,15 @@ pub fn build_memory_records(
                 String::new()
             };
 
-            let key = fs::canonicalize(&entry.path).unwrap_or_else(|_| entry.path.clone());
-            if !seen_paths.insert((key, entry.agent)) {
+            if !seen_paths.insert((entry.source.clone(), entry.agent)) {
                 return None;
             }
 
-            let resolve = |field: &MemoryField| -> String {
-                match field {
-                    MemoryField::Agent => entry.agent.to_string(),
-                    MemoryField::Project => entry.project.clone(),
-                    MemoryField::Type => entry.memory_type.clone(),
-                    MemoryField::Name => entry.name.clone(),
-                    MemoryField::Description => entry.description.clone(),
-                    MemoryField::ModifiedAt => format_mtime(entry.mtime),
-                    MemoryField::CreatedAt => format_mtime(entry.ctime),
-                    MemoryField::Size => entry.size.to_string(),
-                    MemoryField::Lines => entry.body.lines().count().to_string(),
-                    MemoryField::FileName => entry
-                        .path
-                        .file_name()
-                        .map(|n| n.to_string_lossy().to_string())
-                        .unwrap_or_default(),
-                    MemoryField::Path => {
-                        let p = entry.path.to_string_lossy();
-                        p.strip_prefix(home_str.as_str())
-                            .map(|s| format!("~{s}"))
-                            .unwrap_or_else(|| p.to_string())
-                    }
-                    MemoryField::Body => entry.body.clone(),
-                    MemoryField::Matched => matched_snippet.clone(),
-                }
-            };
-
-            let mut record = BTreeMap::new();
-            for field in &args.fields {
-                record.insert(*field, resolve(field));
-            }
-
-            // Ensure sort field is present
-            record
-                .entry(args.sort_field)
-                .or_insert_with(|| resolve(&args.sort_field));
-
-            Some(record)
+            let fields = entry.record(args, &home, &matched_snippet);
+            Some(MemoryRecord {
+                fields,
+                source: entry.source,
+            })
         })
         .collect();
 
@@ -717,14 +339,17 @@ pub fn build_memory_records(
     }
 
     let numeric = args.sort_field.is_numeric();
-    match args.sort_order {
-        SortOrder::Desc => records.sort_by(|a, b| {
-            output::compare_field_values(b.get(&args.sort_field), a.get(&args.sort_field), numeric)
-        }),
-        SortOrder::Asc => records.sort_by(|a, b| {
-            output::compare_field_values(a.get(&args.sort_field), b.get(&args.sort_field), numeric)
-        }),
-    }
+    records.sort_by(|a, b| {
+        let order = output::compare_field_values(
+            a.fields.get(&args.sort_field),
+            b.fields.get(&args.sort_field),
+            numeric,
+        );
+        match args.sort_order {
+            SortOrder::Desc => order.reverse(),
+            SortOrder::Asc => order,
+        }
+    });
 
     Ok(records)
 }
@@ -740,7 +365,7 @@ pub fn run(args: MemoryResolvedArgs, filter: &FilterArgs) -> Result<(), String> 
 
     let query = filter.query.clone().unwrap_or_default();
     let mut records = match build_memory_records(&args, filter) {
-        Ok(r) => r,
+        Ok(r) => r.into_iter().map(|record| record.fields).collect(),
         Err(e) if !filter.remote.is_empty() && crate::is_empty_result_error(&e) => {
             if crate::color::is_debug() {
                 eprintln!("[debug] local memory: {}", e);
@@ -873,53 +498,5 @@ mod tests {
     #[test]
     fn test_decode_project_name_home_prefix() {
         assert_eq!(decode_claude_project("-home-user-projects-myapp"), "myapp");
-    }
-
-    #[test]
-    fn escaped_prefix_is_literal() {
-        let pattern = format!("{}/rules/**/*.md", glob::Pattern::escape("/tmp/a[b]*c?/d"));
-        let wildcard = first_wildcard(&pattern);
-        assert_eq!(&pattern[wildcard..], "**/*.md");
-        let dir = &pattern[..pattern[..wildcard].rfind('/').unwrap()];
-        assert_eq!(unescape_glob(dir), "/tmp/a[b]*c?/d/rules");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn recursive_glob_walks_a_directory_reached_through_another_path() {
-        let tmp = tempfile::tempdir().unwrap();
-        let base = tmp.path();
-        fs::create_dir_all(base.join("actual/rules")).unwrap();
-        fs::write(base.join("actual/rules/r.md"), "x").unwrap();
-        // `alias` sorts first and resolves to the same directory, but only
-        // the `actual/rules` path matches the pattern.
-        std::os::unix::fs::symlink(base.join("actual/rules"), base.join("alias")).unwrap();
-        let pattern = format!(
-            "{}/**/rules/*.md",
-            glob::Pattern::escape(&base.to_string_lossy())
-        );
-        let found = glob_files(&pattern);
-        assert!(found.contains(&base.join("actual/rules/r.md")), "{found:?}");
-    }
-
-    #[test]
-    fn recursive_glob_matches_nested_files_only_under_the_pattern() {
-        let tmp = tempfile::tempdir().unwrap();
-        let base = tmp.path().join("we[ird]*");
-        fs::create_dir_all(base.join("rules/a/b")).unwrap();
-        fs::write(base.join("rules/top.md"), "x").unwrap();
-        fs::write(base.join("rules/a/b/deep.md"), "x").unwrap();
-        fs::write(base.join("rules/a/skip.txt"), "x").unwrap();
-        fs::write(base.join("other.md"), "x").unwrap();
-        let pattern = format!(
-            "{}/rules/**/*.md",
-            glob::Pattern::escape(&base.to_string_lossy())
-        );
-        let mut found: Vec<String> = glob_files(&pattern)
-            .iter()
-            .map(|p| p.strip_prefix(&base).unwrap().to_string_lossy().to_string())
-            .collect();
-        found.sort();
-        assert_eq!(found, vec!["rules/a/b/deep.md", "rules/top.md"]);
     }
 }

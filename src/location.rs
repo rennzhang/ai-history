@@ -29,7 +29,8 @@ impl Location {
     pub fn parse(value: &str) -> Result<Self, String> {
         let fields: Vec<_> = value.split(':').collect();
         let invalid = || {
-            "Invalid position; use the position from `ai-history search --json` or --verbose".to_string()
+            "Invalid position; use the position from `ai-history search --json` or --verbose"
+                .to_string()
         };
         if fields.len() != 6
             || fields[0] != "v1"

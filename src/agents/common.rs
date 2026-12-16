@@ -37,10 +37,10 @@ pub fn format_record_time(ts: Option<&str>) -> Option<String> {
 pub fn strip_home(path: &str, home: &Path) -> String {
     let home_str = home.to_string_lossy();
     let home_str = home_str.trim_end_matches('/');
-    if let Some(rest) = path.strip_prefix(home_str) {
-        if rest.is_empty() || rest.starts_with('/') {
-            return rest.trim_start_matches('/').to_string();
-        }
+    if let Some(rest) = path.strip_prefix(home_str)
+        && (rest.is_empty() || rest.starts_with('/'))
+    {
+        return rest.trim_start_matches('/').to_string();
     }
     path.to_string()
 }
@@ -113,19 +113,30 @@ pub fn for_each_jsonl_value(path: &Path, visit: impl FnMut(&serde_json::Value) -
 /// the iteration.
 pub fn for_each_jsonl_value_bytes(
     data: &[u8],
+    visit: impl FnMut(&serde_json::Value) -> bool,
+) -> bool {
+    visit_jsonl_candidates(data, |_| true, visit)
+}
+
+/// A prefilter may reject whole lines before JSON parsing. A final record
+/// without a newline (including a segment cut at a byte offset) still counts.
+pub fn visit_jsonl_candidates(
+    mut data: &[u8],
+    keep: impl Fn(&[u8]) -> bool,
     mut visit: impl FnMut(&serde_json::Value) -> bool,
 ) -> bool {
-    for line_bytes in data.split(|&b| b == b'\n') {
-        if line_bytes.len() < 2 {
-            continue;
+    while !data.is_empty() {
+        let end = memchr::memchr(b'\n', data).unwrap_or(data.len());
+        let line = &data[..end];
+        if line.len() >= 2
+            && keep(line)
+            && let Ok(text) = std::str::from_utf8(line)
+            && let Ok(value) = serde_json::from_str(text)
+            && !visit(&value)
+        {
+            return false;
         }
-        if let Ok(line) = std::str::from_utf8(line_bytes) {
-            if let Ok(val) = serde_json::from_str::<serde_json::Value>(line) {
-                if !visit(&val) {
-                    return false;
-                }
-            }
-        }
+        data = data.get(end + 1..).unwrap_or_default();
     }
     true
 }
@@ -274,15 +285,15 @@ pub fn percent_decode(s: &str) -> String {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Some(b) = s
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Some(b) = s
                 .get(i + 1..i + 3)
                 .and_then(|h| u8::from_str_radix(h, 16).ok())
-            {
-                out.push(b);
-                i += 3;
-                continue;
-            }
+        {
+            out.push(b);
+            i += 3;
+            continue;
         }
         out.push(bytes[i]);
         i += 1;

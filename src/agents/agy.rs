@@ -1,103 +1,26 @@
 use super::entries::{RecordVisitor, SearchKind as K, TypedVisitor};
-use std::collections::HashMap;
-use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock, Mutex};
 
 use super::AgentPlugin;
 use super::Message;
-use super::common::canonicalize_if_exists;
 use super::common::for_each_jsonl_value_bytes;
 use super::common::is_safe_cli_id;
 use super::common::mmap_file;
-use super::common::percent_decode;
 use super::common::strip_home;
 use super::common::tagged_user_body;
 use super::common::visit_tool_call;
 use super::{MemoryKind, MemorySource};
+
+mod cwd;
 
 pub static PLUGIN: AgyPlugin = AgyPlugin;
 
 /// Google Antigravity CLI (`agy`).
 ///
 /// Layout: `~/.gemini/antigravity-cli/brain/<conversation-id>/.system_generated/logs/transcript.jsonl`
-/// The transcript itself carries no cwd; it is resolved through the cache files
-/// under `~/.gemini/antigravity-cli/cache/` (`last_conversations.json`,
-/// `conversation_metadata.json`).
+/// The transcript carries no cwd. Both native and T3 layouts store it
+/// alongside `brain/` in `conversation_summaries.db` or legacy JSON caches.
 pub struct AgyPlugin;
-
-/// conversation-id → cwd index built from the Antigravity cache files.
-struct CwdIndex {
-    by_id: HashMap<String, String>,
-}
-
-impl CwdIndex {
-    fn load(base: &Path) -> Self {
-        let mut by_id = HashMap::new();
-
-        // cache/conversation_metadata.json: {"conversations": {"<id>": {"summary": {"WorkspaceURIs": ["file:///path", ...]}}}}
-        if let Ok(content) = fs::read_to_string(base.join("cache/conversation_metadata.json")) {
-            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&content) {
-                if let Some(convs) = val.get("conversations").and_then(|v| v.as_object()) {
-                    for (id, entry) in convs {
-                        let uris = entry
-                            .pointer("/summary/WorkspaceURIs")
-                            .and_then(|v| v.as_array());
-                        let Some(uris) = uris else { continue };
-                        let paths: Vec<String> = uris
-                            .iter()
-                            .filter_map(|u| u.as_str())
-                            .filter_map(|u| u.strip_prefix("file://"))
-                            .map(percent_decode)
-                            .filter(|p| !p.is_empty())
-                            .collect();
-                        // `agy --add-dir /tmp` appends /tmp as an extra workspace;
-                        // prefer the real project dir, fall back to whatever is first.
-                        let cwd = paths
-                            .iter()
-                            .find(|p| p.as_str() != "/tmp")
-                            .or_else(|| paths.first())
-                            .cloned();
-                        if let Some(cwd) = cwd {
-                            by_id.insert(id.clone(), canonicalize_if_exists(&cwd));
-                        }
-                    }
-                }
-            }
-        }
-
-        // cache/last_conversations.json: {"<cwd>": "<id>"} — newer, overrides metadata.
-        if let Ok(content) = fs::read_to_string(base.join("cache/last_conversations.json")) {
-            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&content) {
-                if let Some(map) = val.as_object() {
-                    for (cwd, id) in map {
-                        if let Some(id) = id.as_str() {
-                            by_id.insert(id.to_string(), canonicalize_if_exists(cwd));
-                        }
-                    }
-                }
-            }
-        }
-
-        Self { by_id }
-    }
-}
-
-static CWD_INDEX_CACHE: LazyLock<Mutex<HashMap<PathBuf, Arc<CwdIndex>>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-
-fn cwd_index(base: &Path) -> Arc<CwdIndex> {
-    if let Ok(cache) = CWD_INDEX_CACHE.lock() {
-        if let Some(idx) = cache.get(base) {
-            return Arc::clone(idx);
-        }
-    }
-    let idx = Arc::new(CwdIndex::load(base));
-    if let Ok(mut cache) = CWD_INDEX_CACHE.lock() {
-        cache.insert(base.to_path_buf(), Arc::clone(&idx));
-    }
-    idx
-}
 
 impl AgyPlugin {
     /// Walk up from the transcript to find `brain/<id>`; returns (base, id).
@@ -105,11 +28,11 @@ impl AgyPlugin {
     fn split_path(path: &Path) -> Option<(PathBuf, String)> {
         let mut current = path.parent();
         while let Some(dir) = current {
-            if let Some(parent) = dir.parent() {
-                if parent.file_name().and_then(|s| s.to_str()) == Some("brain") {
-                    let id = dir.file_name()?.to_string_lossy().to_string();
-                    return Some((parent.parent()?.to_path_buf(), id));
-                }
+            if let Some(parent) = dir.parent()
+                && parent.file_name().and_then(|s| s.to_str()) == Some("brain")
+            {
+                let id = dir.file_name()?.to_string_lossy().to_string();
+                return Some((parent.parent()?.to_path_buf(), id));
             }
             current = dir.parent();
         }
@@ -188,7 +111,7 @@ impl AgentPlugin for AgyPlugin {
     }
 
     fn project_desc(&self) -> &'static str {
-        "basename of cwd (raw: home-relative cwd looked up by conversation id in antigravity-cli/cache/*.json)"
+        "basename of cwd (raw: home-relative cwd from conversation_summaries.db or cache/*.json)"
     }
 
     fn glob_patterns(&self) -> &'static [&'static str] {
@@ -255,7 +178,7 @@ impl AgentPlugin for AgyPlugin {
 
     fn resolve_cwd(&self, path: &Path, _home: &Path) -> Option<String> {
         let (base, id) = Self::split_path(path)?;
-        cwd_index(&base).by_id.get(&id).cloned()
+        cwd::lookup(&base, &id)
     }
 
     fn resolve_project(&self, path: &Path, home: &Path) -> Option<String> {
@@ -279,10 +202,10 @@ impl AgentPlugin for AgyPlugin {
 }
 
 fn visit_search_record(val: &serde_json::Value, visit: &mut TypedVisitor<'_>) -> bool {
-    if let Some(message) = AgyPlugin::message_from_value(val) {
-        if !visit(K::from_role(message.role), &message.text) {
-            return false;
-        }
+    if let Some(message) = AgyPlugin::message_from_value(val)
+        && !visit(K::from_role(message.role), &message.text)
+    {
+        return false;
     }
     if val.get("source").and_then(|v| v.as_str()) != Some("MODEL") {
         return true;
@@ -309,7 +232,10 @@ fn visit_search_record(val: &serde_json::Value, visit: &mut TypedVisitor<'_>) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rusqlite::Connection;
+    use std::fs;
     use std::io::Write;
+    use std::time::{Duration, SystemTime};
 
     fn write_transcript(base: &Path, id: &str, body: &str) -> PathBuf {
         let dir = base.join("brain").join(id).join(".system_generated/logs");
@@ -320,6 +246,116 @@ mod tests {
             .write_all(body.as_bytes())
             .unwrap();
         p
+    }
+
+    #[test]
+    fn summaries_restore_t3_projects_and_keep_valid_legacy_mappings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let base = home.join(".t3/userdata/providers/antigravity/profile #1/antigravity-acp");
+        fs::create_dir_all(base.join("cache")).unwrap();
+        let last = base.join("cache/last_conversations.json");
+        fs::write(
+            &last,
+            r#"{"/old":"active","/fallback":"empty","":"active"}"#,
+        )
+        .unwrap();
+        fs::File::open(&last)
+            .unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH)
+            .unwrap();
+        fs::write(
+            base.join("cache/conversation_metadata.json"),
+            r#"{"conversations":{
+                "invalid":{"summary":{"WorkspaceURIs":["file:///archive"]}},
+                "active":{"summary":{"WorkspaceURIs":["file:///stale"]}}
+            }}"#,
+        )
+        .unwrap();
+        let active = write_transcript(&base, "active", "");
+        assert_eq!(PLUGIN.resolve_cwd(&active, home).as_deref(), Some("/old"));
+
+        let db = base.join("conversation_summaries.db");
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch(
+            r#"PRAGMA journal_mode=WAL;
+               CREATE TABLE conversation_summaries(conversation_id TEXT, workspace_uris TEXT);
+               INSERT INTO conversation_summaries VALUES
+                  ('big', zeroblob(1100000)),
+                  ('empty', NULL),
+                  ('invalid', 'broken'),
+                  ('active', '["file:///tmp",null,"file://","file:///folder/a%20b"]'),
+                  ('absent', '["file://", "file://host/foo", "file:///%00"]');"#,
+        )
+        .unwrap();
+        drop(conn);
+        assert_eq!(
+            PLUGIN.resolve_cwd(&active, home).as_deref(),
+            Some("/folder/a b")
+        );
+        let lookup = |id| PLUGIN.resolve_cwd(&write_transcript(&base, id, ""), home);
+        assert_eq!(lookup("empty").as_deref(), Some("/fallback"));
+        assert_eq!(lookup("invalid").as_deref(), Some("/archive"));
+        assert_eq!(lookup("absent"), None);
+        assert!(!base.join("conversation_summaries.db-wal").exists());
+        assert!(!base.join("conversation_summaries.db-shm").exists());
+
+        fs::write(&last, r#"{"/new":"active"}"#).unwrap();
+        fs::File::open(&last)
+            .unwrap()
+            .set_modified(SystemTime::now() + Duration::from_secs(60))
+            .unwrap();
+        assert_eq!(PLUGIN.resolve_cwd(&active, home).as_deref(), Some("/new"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn follows_native_wal_through_a_symlink_and_refreshes_the_index() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join(".gemini/antigravity-cli");
+        let path = write_transcript(&base, "one", "");
+        let real = tmp.path().join("real.db");
+        let conn = Connection::open(&real).unwrap();
+        std::os::unix::fs::symlink(&real, base.join("conversation_summaries.db")).unwrap();
+        conn.execute_batch(
+            r#"PRAGMA journal_mode=WAL;
+               CREATE TABLE conversation_summaries(conversation_id TEXT, workspace_uris TEXT);
+               INSERT INTO conversation_summaries VALUES ('one', '["file:///before"]');
+               PRAGMA wal_checkpoint(TRUNCATE);"#,
+        )
+        .unwrap();
+        let cwd = || PLUGIN.resolve_cwd(&path, tmp.path());
+        assert_eq!(cwd().as_deref(), Some("/before"));
+        conn.execute_batch(
+            r#"UPDATE conversation_summaries SET workspace_uris = '["file:///after"]';"#,
+        )
+        .unwrap();
+        assert_eq!(cwd().as_deref(), Some("/after"));
+        assert!(!base.join("conversation_summaries.db-wal").exists());
+        assert!(!base.join("conversation_summaries.db-shm").exists());
+    }
+
+    #[test]
+    fn a_wal_without_shared_memory_does_not_create_a_sidecar() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join(".gemini/antigravity-cli");
+        let path = write_transcript(&base, "one", "");
+        let conn = Connection::open(tmp.path().join("real.db")).unwrap();
+        conn.execute_batch(
+            r#"PRAGMA journal_mode=WAL;
+               CREATE TABLE conversation_summaries(conversation_id TEXT, workspace_uris TEXT);
+               INSERT INTO conversation_summaries VALUES ('one', '["file:///new"]');"#,
+        )
+        .unwrap();
+        for suffix in ["", "-wal"] {
+            fs::copy(
+                tmp.path().join(format!("real.db{suffix}")),
+                base.join(format!("conversation_summaries.db{suffix}")),
+            )
+            .unwrap();
+        }
+        assert_eq!(PLUGIN.resolve_cwd(&path, tmp.path()), None);
+        assert!(!base.join("conversation_summaries.db-shm").exists());
     }
 
     #[test]
@@ -356,7 +392,9 @@ mod tests {
     #[test]
     fn parses_t3_antigravity_acp_user_request() {
         let tmp = tempfile::tempdir().unwrap();
-        let base = tmp.path().join(".t3/userdata/providers/antigravity/hash123/antigravity-acp");
+        let base = tmp
+            .path()
+            .join(".t3/userdata/providers/antigravity/hash123/antigravity-acp");
         let body = concat!(
             r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-01T08:00:00Z","content":"<USER_REQUEST>\n<t3_code_instructions>\nlong rules\n</t3_code_instructions>\n\n<user_request>\nactual prompt\n</user_request>\n</USER_REQUEST>"}"#,
             "\n",
@@ -427,18 +465,8 @@ mod tests {
             ),
         )
         .unwrap();
-        // index is cached per base dir; use a fresh base to pick up the new file
-        let base2 = tmp.path().join("alt/.gemini/antigravity-cli");
-        fs::create_dir_all(base2.join("cache")).unwrap();
-        fs::copy(
-            base.join("cache/last_conversations.json"),
-            base2.join("cache/last_conversations.json"),
-        )
-        .unwrap();
-        let _ = d;
-        let d2 = write_transcript(&base2, "dddd", "");
         assert_eq!(
-            PLUGIN.resolve_project(&d2, home).as_deref(),
+            PLUGIN.resolve_project(&d, home).as_deref(),
             Some("src/proj")
         );
         assert_eq!(PLUGIN.resolve_project(&c, home).as_deref(), Some("?"));

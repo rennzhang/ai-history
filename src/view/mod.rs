@@ -12,9 +12,7 @@ mod render;
 mod turn;
 
 pub(crate) use marks::{DEFAULT_IMPLICIT_TURNS, DEFAULT_MAX_CHARS};
-pub(crate) use render::{
-    cap_record, render_json, render_outline, render_transcript, Fmt, Options,
-};
+pub(crate) use render::{Fmt, Options, cap_record, render_json, render_outline, render_transcript};
 pub(crate) use turn::Window;
 
 /// Which sides of a turn `get` prints. Turn numbers stay global: a user

@@ -155,21 +155,25 @@ fn visit_search_record(val: &serde_json::Value, visit: &mut TypedVisitor<'_>) ->
     let Some(parts) = msg.get("content").and_then(|v| v.as_array()) else {
         return true;
     };
-    parts.iter().all(|part| match part.get("type").and_then(|v| v.as_str()) {
-        Some("text") => {
-            let text = part.get("text").and_then(|v| v.as_str());
-            match role {
-                "user" => text.is_none_or(|t| visit(K::User, t)),
-                "assistant" => text.is_none_or(|t| visit(K::Assistant, t)),
-                "toolResult" => text.is_none_or(|t| visit(K::ToolOutput, t)),
-                _ => true,
+    parts
+        .iter()
+        .all(|part| match part.get("type").and_then(|v| v.as_str()) {
+            Some("text") => {
+                let text = part.get("text").and_then(|v| v.as_str());
+                match role {
+                    "user" => text.is_none_or(|t| visit(K::User, t)),
+                    "assistant" => text.is_none_or(|t| visit(K::Assistant, t)),
+                    "toolResult" => text.is_none_or(|t| visit(K::ToolOutput, t)),
+                    _ => true,
+                }
             }
-        }
-        Some("toolCall") => visit_tool_call(part.get("name"), part.get("arguments"), &mut |text| {
-            visit(K::ToolInput, text)
-        }),
-        _ => true,
-    })
+            Some("toolCall") => {
+                visit_tool_call(part.get("name"), part.get("arguments"), &mut |text| {
+                    visit(K::ToolInput, text)
+                })
+            }
+            _ => true,
+        })
 }
 
 impl AgentPlugin for OmpPlugin {
@@ -237,6 +241,16 @@ impl AgentPlugin for OmpPlugin {
         for_each_jsonl_value_bytes(data, |val| visit_message_value(val, visit));
     }
 
+    fn candidate_reader(&self) -> Option<super::CandidateReader> {
+        Some(|path, candidate, matches| {
+            mmap_file(path).is_some_and(|data| {
+                !super::common::visit_jsonl_candidates(&data, candidate, |val| {
+                    visit_search_record(val, &mut |kind, text| !matches(kind, text))
+                })
+            })
+        })
+    }
+
     fn iter_search_records(&self, path: &Path, visit: &mut RecordVisitor<'_>) {
         for_each_jsonl_value(path, |val| {
             visit.record(|emit| visit_search_record(val, emit))
@@ -279,12 +293,7 @@ impl AgentPlugin for OmpPlugin {
     }
 
     fn resolve_project(&self, path: &Path, _home: &Path) -> Option<String> {
-        Some(
-            path.parent()?
-                .file_name()?
-                .to_string_lossy()
-                .into_owned(),
-        )
+        Some(path.parent()?.file_name()?.to_string_lossy().into_owned())
     }
 
     fn resolve_title(&self, path: &Path, home: &Path) -> Option<String> {
@@ -331,7 +340,10 @@ mod tests {
     #[test]
     fn reads_id_cwd_and_title_from_the_head_records() {
         let meta = read_meta(&fixture_bytes());
-        assert_eq!(meta.id.as_deref(), Some("0a1b2c3d-4e5f-6789-abcd-ef0123456789"));
+        assert_eq!(
+            meta.id.as_deref(),
+            Some("0a1b2c3d-4e5f-6789-abcd-ef0123456789")
+        );
         assert_eq!(meta.cwd.as_deref(), Some("/Users/example/src/api-server"));
         assert_eq!(meta.title.as_deref(), Some("Fix OAuth token refresh"));
     }
@@ -344,15 +356,18 @@ mod tests {
             msgs.push(m);
             true
         });
-        let roles: Vec<_> = msgs
-            .iter()
-            .map(|m| (m.role, m.text.as_str()))
-            .collect();
+        let roles: Vec<_> = msgs.iter().map(|m| (m.role, m.text.as_str())).collect();
         assert_eq!(
             roles,
             vec![
-                (super::super::MessageRole::User, "the token refresh fails on restart"),
-                (super::super::MessageRole::Assistant, "I'll look at the refresh path."),
+                (
+                    super::super::MessageRole::User,
+                    "the token refresh fails on restart"
+                ),
+                (
+                    super::super::MessageRole::Assistant,
+                    "I'll look at the refresh path."
+                ),
                 (
                     super::super::MessageRole::Assistant,
                     "The clock skew check was inverted."
@@ -376,10 +391,7 @@ mod tests {
             kinds,
             vec![
                 (K::User, "the token refresh fails on restart".to_string()),
-                (
-                    K::Assistant,
-                    "I'll look at the refresh path.".to_string()
-                ),
+                (K::Assistant, "I'll look at the refresh path.".to_string()),
                 (K::ToolInput, "read".to_string()),
                 (K::ToolInput, "Reading refresh path".to_string()),
                 (
@@ -412,9 +424,7 @@ mod tests {
     #[test]
     fn subagent_transcripts_have_a_parent_and_no_resume() {
         let tmp = tempfile::tempdir().unwrap();
-        let sessions = tmp
-            .path()
-            .join(".omp/agent/sessions/--Users-example-src--");
+        let sessions = tmp.path().join(".omp/agent/sessions/--Users-example-src--");
         std::fs::create_dir_all(&sessions).unwrap();
         let parent = sessions.join("2026-10-08T08-35-28-052Z_0a1b2c3d-4e5f.jsonl");
         std::fs::write(&parent, fixture_bytes()).unwrap();

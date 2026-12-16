@@ -2,6 +2,8 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+use rayon::prelude::*;
+
 use crate::agents;
 use crate::cli::{Field, FieldFilter, SearchMode, SortOrder};
 use crate::collector;
@@ -80,7 +82,11 @@ fn resolve_session_inner(
         .map(normalize_session_ref)
         .filter(|session_ref| !session_ref.is_empty())
     {
-        return resolve_session_ref(&session_ref, home);
+        let agent = filters
+            .iter()
+            .find(|filter| filter.field == Field::Agent)
+            .map(|filter| filter.value.as_str());
+        return resolve_session_ref(&session_ref, home, agent);
     }
 
     // 2. Query / filters → latest via pipeline
@@ -295,7 +301,7 @@ fn read_first_field(reader: &mut impl std::io::BufRead) -> std::io::Result<Stdin
 /// form so they resolve correctly. TSV-decoded fallback only kicks in when
 /// the raw value isn't a real file or session ID — that's the
 /// `ai-history ... -o path | ai-history get` round-trip path.
-pub fn resolve_session_ref(s: &str, home: &Path) -> Result<PathBuf, String> {
+pub fn resolve_session_ref(s: &str, home: &Path, agent: Option<&str>) -> Result<PathBuf, String> {
     let s = strip_ltsv_prefix(s);
 
     // Try as file path
@@ -323,13 +329,13 @@ pub fn resolve_session_ref(s: &str, home: &Path) -> Result<PathBuf, String> {
         if session_exists(&pb) {
             return Ok(pb);
         }
-        if let Ok(p) = resolve_by_id(&unescaped, home) {
+        if let Ok(p) = resolve_by_id(&unescaped, home, agent) {
             return Ok(p);
         }
     }
 
     // Try as session ID (use unquoted value)
-    resolve_by_id(unquoted, home)
+    resolve_by_id(unquoted, home, agent)
 }
 
 /// A session reference exists as a file, or as a virtual session of a plugin
@@ -341,86 +347,57 @@ fn session_exists(path: &Path) -> bool {
             .is_some()
 }
 
-fn resolve_by_id(id: &str, home: &Path) -> Result<PathBuf, String> {
-    // Several files can hold one session (e.g. a Gemini log migrated from
-    // .json to .jsonl); pick the copy `ai-history list` lists. Explicit references
-    // also reach archived sessions.
-    let files = collector::collect_all_files(0);
-    let resolve_fields = [Field::Id];
-    let opts = resolver::ResolveOpts::default();
-
-    // Preferred file per session: exact id matches, then id-prefix matches,
-    // each keyed by (id, parent id). One id under several parents (e.g.
-    // subagent transcripts of different sessions) is ambiguous.
-    let mut exact: HashMap<String, (PathBuf, SystemTime)> = HashMap::new();
-    let mut prefix_matches: HashMap<(String, String), (PathBuf, SystemTime)> = HashMap::new();
-    let better = |a: &PathBuf, a_mtime: SystemTime, b: &PathBuf, b_mtime: SystemTime| {
-        pipeline::copy_preference(a, a_mtime) > pipeline::copy_preference(b, b_mtime)
-    };
-
-    for (fpath, mtime) in &files {
-        let plugin = agents::find_plugin_for_path(fpath);
-        let fields = resolver::resolve_fields(fpath, plugin, *mtime, home, &resolve_fields, &opts);
-        let Some(v) = fields.get(&Field::Id) else {
-            continue;
-        };
-        if !v.starts_with(id) {
+fn resolve_by_id(id: &str, home: &Path, agent: Option<&str>) -> Result<PathBuf, String> {
+    // Even a complete id can occur under another agent or parent. Check all
+    // owners before choosing a copy, including archived and child sessions.
+    let candidates: Vec<_> = collector::collect_all_files(0)
+        .into_par_iter()
+        .filter_map(|(path, mtime)| {
+            let key = crate::session::SessionKey::read(&path, home, agent, id)?;
+            Some((key, path, mtime))
+        })
+        .collect();
+    let exact = candidates.iter().any(|(key, _, _)| key.id == id);
+    let mut best: HashMap<_, (PathBuf, SystemTime)> = HashMap::new();
+    for (key, path, mtime) in candidates {
+        if exact && key.id != id {
             continue;
         }
-        let parent = plugin.parent_session_id(fpath).unwrap_or_default();
-        // Files come newest first (ties by path, like `copy_preference`), so
-        // the first dedicated file of a top-level session is the preferred
-        // copy. Only subagent ids, which may repeat under other parents, and
-        // secondary records keep looking.
-        if v == id && parent.is_empty() && !plugin.is_secondary_record(fpath) {
-            return Ok(fpath.clone());
-        }
-        let candidates = if v == id {
-            exact.entry(parent)
-        } else if v.starts_with(id) {
-            match prefix_matches.entry((v.clone(), parent)) {
-                std::collections::hash_map::Entry::Occupied(mut e) => {
-                    if better(fpath, *mtime, &e.get().0, e.get().1) {
-                        e.insert((fpath.clone(), *mtime));
-                    }
-                    continue;
-                }
-                std::collections::hash_map::Entry::Vacant(e) => {
-                    e.insert((fpath.clone(), *mtime));
-                    continue;
-                }
-            }
-        } else {
+        if let Some((current, time)) = best.get(&key)
+            && collector::copy_preference(current, *time)
+                >= collector::copy_preference(&path, mtime)
+        {
             continue;
-        };
-        match candidates {
-            std::collections::hash_map::Entry::Occupied(mut e) => {
-                if better(fpath, *mtime, &e.get().0, e.get().1) {
-                    e.insert((fpath.clone(), *mtime));
-                }
-            }
-            std::collections::hash_map::Entry::Vacant(e) => {
-                e.insert((fpath.clone(), *mtime));
+        }
+        best.insert(key, (path, mtime));
+    }
+
+    let mut owners: Vec<_> = best.keys().map(|key| key.agent).collect();
+    owners.sort_unstable();
+    owners.dedup();
+    let kind = if exact { "id" } else { "id prefix" };
+    if owners.len() > 1 {
+        return Err(format!(
+            "Ambiguous session {kind}: {id} (specify --agent from {} or pass the path)",
+            owners.join(", ")
+        ));
+    }
+    // OMP children may carry the parent's id. Preserve exact lookup of
+    // the dedicated top-level log within this agent.
+    if exact && best.len() > 1 {
+        for (key, (path, _)) in &best {
+            if key.parent.is_empty()
+                && !agents::find_plugin_for_path(path).is_secondary_record(path)
+            {
+                return Ok(path.clone());
             }
         }
     }
-
-    let mut exact = exact.into_values();
-    match (exact.next(), exact.next()) {
-        (Some((path, _)), None) => return Ok(path),
-        (Some(_), Some(_)) => {
-            return Err(format!(
-                "Ambiguous session id: {} (several sessions; pass the path instead)",
-                id
-            ));
-        }
-        (None, _) => {}
-    }
-    let mut matches = prefix_matches.into_values();
+    let mut matches = best.into_values();
     match (matches.next(), matches.next()) {
-        (None, _) => Err(format!("No session found for id: {}", id)),
+        (None, _) => Err(format!("No session found for id: {id}")),
         (Some((path, _)), None) => Ok(path),
-        _ => Err(format!("Ambiguous session id prefix: {}", id)),
+        _ => Err(format!("Ambiguous session {kind}: {id} (pass the path)")),
     }
 }
 
@@ -437,7 +414,12 @@ fn strip_session_link(s: &str) -> Option<&str> {
     {
         return None;
     }
-    let id = rest.split(['?', '#']).next().unwrap_or(rest).trim_matches('/').trim();
+    let id = rest
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(rest)
+        .trim_matches('/')
+        .trim();
     (!id.is_empty()).then_some(id)
 }
 
@@ -585,8 +567,8 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let raw_path = tmp.path().join("raw\\tfile.jsonl");
         std::fs::write(&raw_path, "").unwrap();
-        let resolved =
-            resolve_session_ref(raw_path.to_str().unwrap(), tmp.path()).expect("literal path");
+        let resolved = resolve_session_ref(raw_path.to_str().unwrap(), tmp.path(), None)
+            .expect("literal path");
         assert_eq!(resolved, raw_path);
     }
 
@@ -600,7 +582,7 @@ mod tests {
         let real_path = tmp.path().join("real\ttab.jsonl"); // literal TAB
         std::fs::write(&real_path, "").unwrap();
         let escaped = format!("{}/real\\ttab.jsonl", tmp.path().display());
-        let resolved = resolve_session_ref(&escaped, tmp.path()).expect("decoded fallback");
+        let resolved = resolve_session_ref(&escaped, tmp.path(), None).expect("decoded fallback");
         assert_eq!(resolved, real_path);
     }
 
@@ -640,15 +622,24 @@ mod tests {
             normalize_session_ref(&format!("codex://threads/{id}?foo=bar")),
             id
         );
-        assert_eq!(normalize_session_ref(&format!("omp://threads/{id}#frag")), id);
-        assert_eq!(normalize_session_ref(&format!("  codex://threads/{id}/  ")), id);
+        assert_eq!(
+            normalize_session_ref(&format!("omp://threads/{id}#frag")),
+            id
+        );
+        assert_eq!(
+            normalize_session_ref(&format!("  codex://threads/{id}/  ")),
+            id
+        );
         // Non-link references keep their existing meaning.
         assert_eq!(normalize_session_ref("plain-id"), "plain-id");
         assert_eq!(
             normalize_session_ref("mydev:/tmp/session.jsonl"),
             "mydev:/tmp/session.jsonl"
         );
-        assert_eq!(normalize_session_ref("codex://not-a-thread/x"), "codex://not-a-thread/x");
+        assert_eq!(
+            normalize_session_ref("codex://not-a-thread/x"),
+            "codex://not-a-thread/x"
+        );
         assert_eq!(normalize_session_ref(""), "");
     }
 }

@@ -173,12 +173,11 @@ impl JsonlSession {
                     session.clear();
                     messages.into_iter().for_each(|m| session.upsert(m));
                 }
-            } else if is_metadata_record(&record) {
-                if let Some(serde_json::Value::Array(messages)) =
+            } else if is_metadata_record(&record)
+                && let Some(serde_json::Value::Array(messages)) =
                     record.as_object_mut().and_then(|o| o.remove("messages"))
-                {
-                    messages.into_iter().for_each(|m| session.upsert(m));
-                }
+            {
+                messages.into_iter().for_each(|m| session.upsert(m));
             }
         }
         session
@@ -240,12 +239,12 @@ fn jsonl_session_id(data: &[u8]) -> Option<String> {
 fn derive_gemini_base<'a>(path: &'a Path, project: &str) -> Option<&'a Path> {
     let mut current = path.parent();
     while let Some(dir) = current {
-        if dir.file_name().and_then(|s| s.to_str()) == Some(project) {
-            if let Some(parent) = dir.parent() {
-                let parent_name = parent.file_name().and_then(|s| s.to_str());
-                if matches!(parent_name, Some("tmp" | "history")) {
-                    return parent.parent();
-                }
+        if dir.file_name().and_then(|s| s.to_str()) == Some(project)
+            && let Some(parent) = dir.parent()
+        {
+            let parent_name = parent.file_name().and_then(|s| s.to_str());
+            if matches!(parent_name, Some("tmp" | "history")) {
+                return parent.parent();
             }
         }
         current = dir.parent();
@@ -284,157 +283,8 @@ fn resolve_hash_to_path(hash: &str, home: &Path) -> Option<String> {
     None
 }
 
-/// Convert one Gemini message record into a transcript message and visit it.
-/// Returns `false` to stop iteration.
-fn visit_message(val: &serde_json::Value, visit: &mut dyn FnMut(Message) -> bool) -> bool {
-    let ts = val.get("timestamp").and_then(|v| v.as_str());
-    match val.get("type").and_then(|v| v.as_str()) {
-        Some("user") => {
-            // chats/session-*.json(l) uses "content", logs.json uses "message"
-            let text = val
-                .get("content")
-                .and_then(first_text_part)
-                .or_else(|| val.get("message").and_then(|v| v.as_str()));
-            if let Some(text) = text {
-                if !text.starts_with('<') {
-                    return visit(Message::user(text.to_string()).with_ts(ts));
-                }
-            }
-        }
-        Some("gemini") => {
-            if let Some(text) = val.get("content").and_then(assistant_text) {
-                return visit(Message::assistant(text).with_ts(ts));
-            }
-        }
-        _ => {}
-    }
-    true
-}
-
-/// Search texts of one Gemini message record: the user prompt, each answer
-/// part of a turn (visited separately, so each is one JSON string), and its
-/// tool calls with their arguments and results. Returns `false` to stop.
-fn visit_search_record(val: &serde_json::Value, visit: &mut TypedVisitor<'_>) -> bool {
-    match val.get("type").and_then(|v| v.as_str()) {
-        // every prompt part (injected context `<...>` is skipped), and tool
-        // results sent back as `functionResponse` parts of a user turn
-        Some("user") => {
-            let prompts_ok = {
-                let mut visit_prompt = |text: &str| text.starts_with('<') || visit(K::User, text);
-                val.get("content")
-                    .is_none_or(|content| visit_text_parts(content, &mut visit_prompt))
-                    && val
-                        .get("message")
-                        .and_then(|v| v.as_str())
-                        .is_none_or(&mut visit_prompt)
-            };
-            prompts_ok
-                && val
-                    .get("content")
-                    .and_then(|v| v.as_array())
-                    .is_none_or(|parts| {
-                        parts.iter().all(|part| {
-                            ["functionCall", "functionResponse"].iter().all(|key| {
-                                part.get(*key).is_none_or(|v| {
-                                    visit_function_part(v, &mut |text| {
-                                        visit(
-                                            if *key == "functionCall" {
-                                                K::ToolInput
-                                            } else {
-                                                K::ToolOutput
-                                            },
-                                            text,
-                                        )
-                                    })
-                                })
-                            })
-                        })
-                    })
-        }
-        Some("gemini") => {
-            let content_ok = match val.get("content") {
-                Some(serde_json::Value::String(text)) => visit(K::Assistant, text),
-                Some(serde_json::Value::Array(parts)) => parts.iter().all(|part| {
-                    if part.get("thought").and_then(|v| v.as_bool()) == Some(true) {
-                        return true;
-                    }
-                    part.get("text")
-                        .and_then(|v| v.as_str())
-                        .is_none_or(|text| visit(K::Assistant, text))
-                        && ["functionCall", "functionResponse"].iter().all(|key| {
-                            part.get(key).is_none_or(|v| {
-                                visit_function_part(v, &mut |text| {
-                                    visit(
-                                        if *key == "functionCall" {
-                                            K::ToolInput
-                                        } else {
-                                            K::ToolOutput
-                                        },
-                                        text,
-                                    )
-                                })
-                            })
-                        })
-                }),
-                _ => true,
-            };
-            content_ok
-                && val
-                    .get("toolCalls")
-                    .and_then(|v| v.as_array())
-                    .is_none_or(|calls| {
-                        calls.iter().all(|call| {
-                            visit_tool_call(call.get("name"), call.get("args"), &mut |text| {
-                                visit(K::ToolInput, text)
-                            }) && call.get("result").is_none_or(|result| {
-                                visit_tool_result(result, &mut |text| visit(K::ToolOutput, text))
-                            })
-                        })
-                    })
-        }
-        _ => true,
-    }
-}
-
-/// A tool call's `result`: `functionResponse` parts or other output.
-fn visit_tool_result(result: &serde_json::Value, visit: &mut dyn FnMut(&str) -> bool) -> bool {
-    let Some(items) = result.as_array() else {
-        return visit_tool_output(result, visit);
-    };
-    items.iter().all(|item| match item.get("functionResponse") {
-        Some(response) => visit_function_part(response, visit),
-        None => visit_tool_output(item, visit),
-    })
-}
-
-/// A `functionCall` (`name`, `args`) or `functionResponse` (`name`,
-/// `response`) part; its `id` is not searched.
-fn visit_function_part(part: &serde_json::Value, visit: &mut dyn FnMut(&str) -> bool) -> bool {
-    part.get("name")
-        .and_then(|v| v.as_str())
-        .is_none_or(&mut *visit)
-        && part.get("args").is_none_or(|v| visit_all_strings(v, visit))
-        && part
-            .get("response")
-            .is_none_or(|v| visit_tool_output(v, visit))
-}
-
-/// Answer text of a Gemini turn. `content` is a string, or (after a
-/// `$set.messages` checkpoint) a Parts array mixing thought summaries
-/// (`"thought": true`), function calls and answer text; only the answer
-/// text is kept. Tool-call-only and thought-only turns yield `None`.
-fn assistant_text(content: &serde_json::Value) -> Option<String> {
-    let text: String = match content {
-        serde_json::Value::String(s) => s.clone(),
-        serde_json::Value::Array(parts) => parts
-            .iter()
-            .filter(|p| p.get("thought").and_then(|v| v.as_bool()) != Some(true))
-            .filter_map(|p| p.get("text").and_then(|v| v.as_str()))
-            .collect(),
-        _ => return None,
-    };
-    (!text.trim().is_empty()).then_some(text)
-}
+mod messages;
+use messages::{visit_message, visit_search_record};
 
 /// Local time of a session file name's UTC start time (`2026-06-11T02-44`).
 fn file_time_in<Tz: TimeZone>(utc: &str, tz: &Tz) -> Option<String>
@@ -771,18 +621,18 @@ impl AgentPlugin for GeminiPlugin {
         }
         let root = serde_json::from_slice::<serde_json::Value>(&mmap).ok()?;
         // chats/session-*.json: root is an object with "sessionId"
-        if let Some(id) = root.get("sessionId").and_then(|v| v.as_str()) {
-            if !id.is_empty() {
-                return Some(id.to_string());
-            }
+        if let Some(id) = root.get("sessionId").and_then(|v| v.as_str())
+            && !id.is_empty()
+        {
+            return Some(id.to_string());
         }
         // logs.json: root is an array of objects, take the last sessionId
         if let Some(arr) = root.as_array() {
             for item in arr.iter().rev() {
-                if let Some(id) = item.get("sessionId").and_then(|v| v.as_str()) {
-                    if !id.is_empty() {
-                        return Some(id.to_string());
-                    }
+                if let Some(id) = item.get("sessionId").and_then(|v| v.as_str())
+                    && !id.is_empty()
+                {
+                    return Some(id.to_string());
                 }
             }
         }
@@ -796,215 +646,4 @@ impl AgentPlugin for GeminiPlugin {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn subagent_logs_name_their_parent_and_are_not_resumable() {
-        let tmp = tempfile::tempdir().unwrap();
-        let chats = tmp.path().join(".gemini/tmp/proj/chats");
-        let child = chats.join("parent-uuid/zut36a.jsonl");
-        std::fs::create_dir_all(child.parent().unwrap()).unwrap();
-        std::fs::write(
-            &child,
-            "{\"sessionId\":\"zut36a\",\"projectHash\":\"h\",\"kind\":\"subagent\"}\n",
-        )
-        .unwrap();
-        let home = tmp.path();
-        assert!(PLUGIN.is_subagent(&child));
-        assert_eq!(
-            PLUGIN.parent_session_id(&child).as_deref(),
-            Some("parent-uuid")
-        );
-        assert_eq!(PLUGIN.session_id(&child, home).as_deref(), Some("zut36a"));
-        assert_eq!(PLUGIN.resume_args(&child, home), None);
-        assert_eq!(
-            PLUGIN.resolve_project(&child, home).as_deref(),
-            Some("proj")
-        );
-        let main = chats.join("session-2026-06-11T02-44-acc93477.jsonl");
-        assert!(!PLUGIN.is_subagent(&main));
-        // A base directory named `tmp` with a project named `chats`.
-        let nested = Path::new("/x/tmp/tmp/chats/chats/session-2026-06-11T02-44-acc93477.json");
-        assert!(!PLUGIN.is_subagent(nested));
-        // Extra locations keep the chats/<parent>/<id> layout.
-        let extra = Path::new("/x/gemarchive/proj/chats/parent-uuid/childabc.jsonl");
-        assert_eq!(
-            PLUGIN.parent_session_id(extra).as_deref(),
-            Some("parent-uuid")
-        );
-    }
-
-    fn fixture_path(name: &str) -> PathBuf {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures")
-            .join(name)
-    }
-
-    fn messages(path: &Path) -> Vec<(MessageRole, String)> {
-        let mut out = Vec::new();
-        PLUGIN.iter_messages(path, &mut |m| {
-            out.push((m.role, m.text));
-            true
-        });
-        out
-    }
-
-    #[test]
-    fn jsonl_replays_upserts_rewinds_and_checkpoints() {
-        use MessageRole::{Assistant, User};
-        assert_eq!(
-            messages(&fixture_path("gemini_session.jsonl")),
-            vec![
-                (User, "draft the migration plan".to_string()),
-                (Assistant, "Here is the plan.".to_string()),
-                (User, "add a rollback step".to_string()),
-                (Assistant, "Rollback step added.".to_string()),
-                (Assistant, "Final answer.".to_string()),
-            ]
-        );
-    }
-
-    #[test]
-    fn jsonl_title_only_for_jsonl_without_rewind() {
-        // The fixture contains a `$rewindTo`, so the title comes from replay
-        let path = fixture_path("gemini_session.jsonl");
-        assert_eq!(PLUGIN.resolve_title(&path, Path::new("/")), None);
-        let legacy = fixture_path("gemini_session.json");
-        assert_eq!(PLUGIN.resolve_title(&legacy, Path::new("/")), None);
-    }
-
-    #[test]
-    fn jsonl_checkpoint_replaces_messages() {
-        let checkpoint = r#"{"sessionId":"s","projectHash":"h"}
-{"id":"a","type":"user","content":[{"text":"old"}]}
-{"$set":{"messages":[{"id":"b","type":"user","content":[{"text":"new"}]}]}}
-{"id":"c","type":"user","content":[{"text":"next"}]}
-"#;
-        let ids = |data: &str| -> Vec<String> {
-            JsonlSession::replay(data.as_bytes())
-                .messages
-                .iter()
-                .map(|m| m["id"].as_str().unwrap().to_string())
-                .collect()
-        };
-        assert_eq!(ids(checkpoint), ["b", "c"]);
-        // Rewinding to an unknown id clears the conversation
-        let reset = format!(
-            "{checkpoint}{}\n{}\n",
-            r#"{"$rewindTo":"missing"}"#, r#"{"id":"d","type":"user","content":"after reset"}"#
-        );
-        assert_eq!(ids(&reset), ["d"]);
-    }
-
-    #[test]
-    fn jsonl_session_id_prefers_latest_set() {
-        let path = fixture_path("gemini_session.jsonl");
-        assert_eq!(
-            PLUGIN.resolve_resume_id(&path, Path::new("/")).as_deref(),
-            Some("gemini-jsonl-001")
-        );
-        let data = br#"{"sessionId":"first","projectHash":"h"}
-{"id":"m","type":"user","content":"mentions \"sessionId\""}
-{"$set":{"sessionId":"second"}}
-"#;
-        assert_eq!(jsonl_session_id(data).as_deref(), Some("second"));
-        // Blank or corrupt leading lines and whitespace inside records
-        let data = b"\n{broken\n { \"sessionId\" : \"late\", \"projectHash\": \"h\" }\n";
-        assert_eq!(jsonl_session_id(data).as_deref(), Some("late"));
-        let data =
-            b"{\"sessionId\":\"a\",\"projectHash\":\"h\"}\n { \"$set\": {\"sessionId\":\"b\"}}\n";
-        assert_eq!(jsonl_session_id(data).as_deref(), Some("b"));
-    }
-
-    #[test]
-    fn jsonl_title_defers_to_replay_after_rewind() {
-        let data = br#"{"sessionId":"s","projectHash":"h"}
-{"id":"u1","type":"user","content":[{"text":"typo promt"}]}
-{"id":"g1","type":"gemini","content":"?"}
-{"$rewindTo":"u1"}
-{"id":"u2","type":"user","content":[{"text":"corrected prompt\nsecond line"}]}
-"#;
-        let path = Path::new("/h/.gemini/tmp/p/chats/session-2026-06-01T00-00-abcd1234.jsonl");
-        assert_eq!(
-            PLUGIN.resolve_title_from_mmap(path, Path::new("/"), data),
-            None
-        );
-        let first_prompt = JsonlSession::replay(data)
-            .messages
-            .iter()
-            .find_map(|m| m["content"][0]["text"].as_str().map(str::to_string));
-        assert_eq!(
-            first_prompt.as_deref(),
-            Some("corrected prompt\nsecond line")
-        );
-        let clean = br#"{"sessionId":"s","projectHash":"h"}
-{"id":"u1","type":"user","content":[{"text":"first line\nsecond line"}]}
-"#;
-        assert_eq!(
-            PLUGIN
-                .resolve_title_from_mmap(path, Path::new("/"), clean)
-                .as_deref(),
-            Some("first line")
-        );
-    }
-
-    #[test]
-    fn project_dir_named_tmp_is_not_confused_with_chats() {
-        let home = Path::new("/home/u");
-        let path =
-            Path::new("/home/u/.gemini/tmp/tmp/chats/session-2026-06-01T00-00-abcd1234.jsonl");
-        assert_eq!(PLUGIN.resolve_project(path, home).as_deref(), Some("tmp"));
-        let logs = Path::new("/tmp/x/.gemini/tmp/proj/logs.json");
-        assert_eq!(PLUGIN.resolve_project(logs, home).as_deref(), Some("proj"));
-    }
-
-    #[test]
-    fn cwd_resolves_from_project_root_then_projects_json() {
-        let base = std::env::temp_dir().join(format!("ai-history-gemini-cwd-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&base);
-        fs::create_dir_all(base.join("tmp/tmp/chats")).unwrap();
-        fs::create_dir_all(base.join("tmp/myproj/chats")).unwrap();
-        fs::write(base.join("tmp/tmp/.project_root"), "/tmp\n").unwrap();
-        fs::write(
-            base.join("projects.json"),
-            r#"{"projects":{"/work/myproj":"myproj"}}"#,
-        )
-        .unwrap();
-        let home = Path::new("/nonexistent");
-        let name = "session-2026-06-01T00-00-abcd1234.jsonl";
-        let tmp_session = base.join("tmp/tmp/chats").join(name);
-        let proj_session = base.join("tmp/myproj/chats").join(name);
-        let tmp_cwd = PLUGIN.resolve_cwd(&tmp_session, home);
-        let proj_cwd = PLUGIN.resolve_cwd(&proj_session, home);
-        fs::remove_dir_all(&base).unwrap();
-        assert_eq!(tmp_cwd.as_deref(), Some("/tmp"));
-        assert_eq!(proj_cwd.as_deref(), Some("/work/myproj"));
-    }
-
-    #[test]
-    fn file_name_time_is_utc() {
-        let jst = chrono::FixedOffset::east_opt(9 * 3600).unwrap();
-        assert_eq!(
-            file_time_in("2026-06-11T20-44", &jst).as_deref(),
-            Some("2026-06-12 05:44")
-        );
-        assert_eq!(file_time_in("2026-13-01T00-00", &jst), None);
-
-        let expected = file_time_in("2026-06-11T02-44", &Local).unwrap();
-        for name in [
-            "session-2026-06-11T02-44-acc93477.jsonl",
-            "session-2026-06-11T02-44-1-acc93477.jsonl",
-            "session-2026-06-11T02-44-acc93477.json",
-        ] {
-            let path = PathBuf::from("/h/.gemini/tmp/p/chats").join(name);
-            assert_eq!(
-                PLUGIN
-                    .resolve_date(&path, SystemTime::UNIX_EPOCH)
-                    .as_deref(),
-                Some(expected.as_str()),
-                "{name}"
-            );
-        }
-    }
-}
+mod tests;

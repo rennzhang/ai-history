@@ -11,12 +11,12 @@ use crate::subcmd;
 
 pub fn run(args: ResumeArgs, filter: &FilterArgs) -> Result<(), String> {
     let explicit_session = subcmd::read_session_ref(args.session.as_deref())?;
-    run_with_session(explicit_session, args, filter)
+    run_with_session(explicit_session, &args, filter)
 }
 
-fn run_with_session(
+pub(crate) fn run_with_session(
     explicit_session: Option<String>,
-    args: ResumeArgs,
+    args: &ResumeArgs,
     filter: &FilterArgs,
 ) -> Result<(), String> {
     let home = canonical_home();
@@ -24,14 +24,8 @@ fn run_with_session(
     if let Some(session) = explicit_session.as_deref() {
         let unquoted = strip_quotes(session);
         if let Some((remote_def, remote_ref)) = remote::parse_remote_path(unquoted) {
-            if args.print {
-                println!(
-                    "{}",
-                    remote::format_remote_resume_command(remote_def, remote_ref, &args.extra_args,)
-                );
-                return Ok(());
-            }
-            remote::exec_remote_resume(remote_def, remote_ref, &args);
+            run_remote(remote_def, remote_ref, args, filter);
+            return Ok(());
         }
         remote::check_unknown_remote(unquoted)?;
     }
@@ -48,17 +42,34 @@ fn run_with_session(
     }
 
     let full_cmd = if let Some(session) = explicit_session.as_deref() {
-        build_resume_command_for_ref(&args, filter, session, &home)?
+        build_resume_command_for_ref(args, filter, session, &home)?
     } else {
         // `args.session` was already consumed by `read_session_ref`; do not
         // look at it again here.
-        build_resume_command_for_lookup(&args, filter, &home)?
+        build_resume_command_for_lookup(args, filter, &home)?
     };
     if args.print {
         println!("{}", full_cmd);
         return Ok(());
     }
     exec_resume(&full_cmd);
+}
+
+fn run_remote(
+    remote_def: &crate::config::RemoteDef,
+    remote_ref: &str,
+    args: &ResumeArgs,
+    filter: &FilterArgs,
+) {
+    let agent = filter.agent.as_deref();
+    if args.print {
+        println!(
+            "{}",
+            remote::format_remote_resume_command(remote_def, remote_ref, agent, &args.extra_args)
+        );
+    } else {
+        remote::exec_remote_resume(remote_def, remote_ref, agent, &args.extra_args);
+    }
 }
 
 #[cfg(test)]
@@ -91,11 +102,11 @@ fn build_resume_command_for_lookup(
 
 fn build_resume_command_for_ref(
     args: &ResumeArgs,
-    _filter: &FilterArgs,
+    filter: &FilterArgs,
     session: &str,
     home: &std::path::Path,
 ) -> Result<String, String> {
-    let path = subcmd::resolve_session_ref(session, home)?;
+    let path = subcmd::resolve_session_ref(session, home, filter.agent.as_deref())?;
     build_resume_command_for_path(args, &path, home)
 }
 
@@ -138,7 +149,7 @@ fn build_resume_command_for_path(
     Ok(full_cmd)
 }
 
-pub fn exec_resume(cmd: &str) -> ! {
+fn exec_resume(cmd: &str) -> ! {
     exec_command(cmd)
 }
 
@@ -262,7 +273,7 @@ mod tests {
         let mut filter = default_filter();
         filter.remote = vec!["mydev".to_string()];
 
-        let result = run_with_session(None, args, &filter);
+        let result = run_with_session(None, &args, &filter);
         assert!(result.is_err());
         assert!(
             result
@@ -278,10 +289,13 @@ mod tests {
             host: "mydev.example.com".to_string(),
             ai_history_path: "/usr/local/bin/ai-history".to_string(),
         };
-        let cmd = remote::format_remote_resume_command(&remote, "abc123", &[]);
+        let cmd = remote::format_remote_resume_command(&remote, "abc123", None, &[]);
         assert_eq!(
             cmd,
-            "ssh -t -- 'mydev.example.com' '/usr/local/bin/ai-history' resume 'abc123'"
+            format!(
+                "ssh -t -- 'mydev.example.com' {}",
+                shell_quote("'/usr/local/bin/ai-history' 'resume' 'abc123'")
+            )
         );
     }
 
@@ -295,11 +309,17 @@ mod tests {
         let cmd = remote::format_remote_resume_command(
             &remote,
             "abc123",
+            Some("claude"),
             &["--model".to_string(), "opus".to_string()],
         );
         assert_eq!(
             cmd,
-            "ssh -t -- 'mydev.example.com' 'ai-history' resume 'abc123' -- '--model' 'opus'"
+            format!(
+                "ssh -t -- 'mydev.example.com' {}",
+                shell_quote(
+                    "'ai-history' 'resume' '--agent' 'claude' 'abc123' '--' '--model' 'opus'"
+                )
+            )
         );
     }
 }

@@ -17,7 +17,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::agents::entries::{RecordVisitor, SearchKind};
 use crate::agents::{self};
@@ -191,69 +191,26 @@ pub struct SyncStats {
     pub indexed: usize,
     pub skipped: usize,
     pub pruned: usize,
+    pub streamed: std::collections::HashSet<PathBuf>,
 }
 
-/// Index every file whose `(mtime, size)` changed. `rebuild` drops the cache
-/// first. `progress(done, total)` is called every 200 files.
-pub fn sync(
-    conn: &mut Connection,
-    files: &[(PathBuf, SystemTime)],
-    home: &Path,
-    rebuild: bool,
-    progress: &mut dyn FnMut(usize, usize),
-) -> Result<SyncStats, String> {
-    if rebuild {
-        conn.execute_batch("DELETE FROM files; DELETE FROM msg; DELETE FROM bi;")
-            .map_err(|e| format!("clear index: {e}"))?;
-    }
-    let mut stats = SyncStats::default();
-    // Immediate, not deferred: a deferred transaction that reads first and
-    // writes later fails with SQLITE_BUSY_SNAPSHOT instead of waiting, which
-    // is what concurrent `--index` runs were hitting.
-    let tx = conn
-        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-        .map_err(|e| format!("begin: {e}"))?;
-    // FTS5 does not report an insert rowid, and the bigram table has to carry
-    // the same one, so rowids are assigned here and only ever grow.
-    let mut next_rowid: i64 = tx
-        .query_row("SELECT coalesce(max(rowid), 0) FROM msg", [], |row| row.get(0))
-        .map_err(|e| format!("read rowid: {e}"))?;
-    for (done, (path, mtime)) in files.iter().enumerate() {
-        let path_str = path.to_string_lossy().to_string();
-        let meta = match fs::metadata(path) {
-            Ok(meta) => meta,
-            Err(_) => continue,
-        };
-        let mtime_s = mtime
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs() as i64;
-        let size = meta.len() as i64;
-        let existing: Option<(i64, i64)> = tx
-            .query_row(
-                "SELECT mtime, size FROM files WHERE path = ?1",
-                params![path_str],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()
-            .map_err(|e| format!("read index: {e}"))?;
-        if existing == Some((mtime_s, size)) {
-            stats.skipped += 1;
-            continue;
-        }
-
-        drop_path_rows(&tx, &path_str)?;
-        let plugin = agents::find_plugin_for_path(path);
-        let session_id = plugin.session_id(path, home).unwrap_or_default();
-        let mut insert_error = None;
-        // `text_index` in the output counts every non-empty fragment the
-        // scanner visits, tool fragments included, so the counter has to run
-        // before the kind filter.
-        let mut ordinal = 0usize;
-        // `iter_search_records` rather than `iter_messages`: the rolling
-        // fingerprint and the record/fragment numbering only exist here, and a
-        // hit needs all three to print a position without reopening the file.
-        plugin.iter_search_records(
+fn index_messages(
+    tx: &Connection,
+    plugin: &dyn agents::AgentPlugin,
+    path: &Path,
+    path_str: &str,
+    session_id: &str,
+    next_rowid: &mut i64,
+) -> Result<(), String> {
+    let mut insert_error = None;
+    // `text_index` in the output counts every non-empty fragment the
+    // scanner visits, tool fragments included, so the counter has to run
+    // before the kind filter.
+    let mut ordinal = 0usize;
+    // `iter_search_records` rather than `iter_messages`: the rolling
+    // fingerprint and the record/fragment numbering only exist here, and a
+    // hit needs all three to print a position without reopening the file.
+    plugin.iter_search_records(
             path,
             &mut RecordVisitor::new(&mut |record, fragment, kind, text, fingerprint| {
                 ordinal += 1;
@@ -264,8 +221,8 @@ pub fn sync(
                 {
                     return true;
                 }
-                next_rowid += 1;
-                let rowid = next_rowid;
+                *next_rowid += 1;
+                let rowid = *next_rowid;
                 let written = tx
                     .execute(
                         "INSERT INTO msg(rowid, path, session_id, record, fragment, ordinal, kind, fingerprint, text)
@@ -299,6 +256,76 @@ pub fn sync(
                 true
             }),
         );
+    if let Some(error) = insert_error {
+        return Err(format!("insert search text: {error}"));
+    }
+    Ok(())
+}
+
+/// Index every file whose `(mtime, size)` changed. `rebuild` drops the cache
+/// first. `progress(done, total)` is called every 200 files.
+pub fn sync(
+    conn: &mut Connection,
+    files: &[(PathBuf, SystemTime)],
+    home: &Path,
+    rebuild: bool,
+    progress: &mut dyn FnMut(usize, usize),
+) -> Result<SyncStats, String> {
+    let mut stats = SyncStats::default();
+    // Immediate, not deferred: a deferred transaction that reads first and
+    // writes later fails with SQLITE_BUSY_SNAPSHOT instead of waiting, which
+    // is what concurrent `--index` runs were hitting.
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| format!("begin: {e}"))?;
+    if rebuild {
+        tx.execute_batch("DELETE FROM files; DELETE FROM msg; DELETE FROM bi;")
+            .map_err(|e| format!("clear index: {e}"))?;
+    }
+    ensure_parser_revision(&tx)?;
+    // FTS5 does not report an insert rowid, and the bigram table has to carry
+    // the same one, so rowids are assigned here and only ever grow.
+    let mut next_rowid: i64 = tx
+        .query_row("SELECT coalesce(max(rowid), 0) FROM msg", [], |row| {
+            row.get(0)
+        })
+        .map_err(|e| format!("read rowid: {e}"))?;
+    for (done, (path, mtime)) in files.iter().enumerate() {
+        // A continuation's mtime does not reflect changes to its ancestors.
+        // Read the chain directly, including when a missing parent returns.
+        let plugin = agents::find_plugin_for_path(path);
+        if plugin.is_compressed(path) || plugin.search_spans_files(path) {
+            stats.streamed.insert(path.clone());
+            continue;
+        }
+        let path_str = path.to_string_lossy().to_string();
+        let meta = match fs::metadata(path) {
+            Ok(meta) => meta,
+            Err(_) => continue,
+        };
+        let mtime_s = mtime
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+        let size = meta.len() as i64;
+        // Codex prompt extraction changed without the source log changing.
+        let revision = i64::from(plugin.id() == "codex");
+        let existing: Option<(i64, i64, i64)> = tx
+            .query_row(
+                "SELECT mtime, size, parser_revision FROM files WHERE path = ?1",
+                params![path_str],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()
+            .map_err(|e| format!("read index: {e}"))?;
+        if existing == Some((mtime_s, size, revision)) {
+            stats.skipped += 1;
+            continue;
+        }
+
+        drop_path_rows(&tx, &path_str)?;
+        let session_id = plugin.session_id(path, home).unwrap_or_default();
+        index_messages(&tx, plugin, path, &path_str, &session_id, &mut next_rowid)?;
         // The scan orders sessions by the resolved `modified_at`, not by the
         // file mtime (they differ for codex rollouts). Resolve it once here so
         // the cache can reproduce that order without reopening every file.
@@ -315,10 +342,11 @@ pub fn sync(
         .cloned()
         .unwrap_or_default();
         tx.execute(
-            "INSERT INTO files(path, mtime, size, modified_at) VALUES (?1, ?2, ?3, ?4)
+            "INSERT INTO files(path, mtime, size, modified_at, parser_revision)
+             VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT(path) DO UPDATE SET mtime = excluded.mtime, size = excluded.size,
-                                            modified_at = excluded.modified_at",
-            params![path_str, mtime_s, size, modified_at],
+                 modified_at = excluded.modified_at, parser_revision = excluded.parser_revision",
+            params![path_str, mtime_s, size, modified_at, revision],
         )
         .map_err(|e| format!("record file: {e}"))?;
         stats.indexed += 1;
@@ -327,6 +355,29 @@ pub fn sync(
         }
     }
 
+    prune_stale(&tx, &mut stats)?;
+    tx.commit().map_err(|e| format!("commit: {e}"))?;
+    Ok(stats)
+}
+
+// Existing entries start at revision zero. Migrate inside the writer
+// transaction, and refresh only affected files as they enter the query scope.
+fn ensure_parser_revision(tx: &rusqlite::Transaction<'_>) -> Result<(), String> {
+    let present: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('files') WHERE name = 'parser_revision')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|e| format!("inspect parser revision: {e}"))?;
+    if !present {
+        tx.execute_batch("ALTER TABLE files ADD COLUMN parser_revision INTEGER NOT NULL DEFAULT 0")
+            .map_err(|e| format!("add parser revision: {e}"))?;
+    }
+    Ok(())
+}
+
+fn prune_stale(tx: &rusqlite::Transaction<'_>, stats: &mut SyncStats) -> Result<(), String> {
     // Sessions get deleted or rotated out of the agent's directory. Drop their
     // rows so a dead path never comes back as a candidate.
     let mut stale = Vec::new();
@@ -339,20 +390,19 @@ pub fn sync(
             .map_err(|e| format!("read index: {e}"))?;
         for row in rows {
             let path = row.map_err(|e| format!("read index: {e}"))?;
-            if !Path::new(&path).exists() {
+            if stats.streamed.contains(Path::new(&path)) || !Path::new(&path).exists() {
                 stale.push(path);
             }
         }
     }
     for path in &stale {
-        drop_path_rows(&tx, path)?;
+        drop_path_rows(tx, path)?;
         tx.execute("DELETE FROM files WHERE path = ?1", params![path])
             .map_err(|e| format!("drop stale file: {e}"))?;
         stats.pruned += 1;
     }
 
-    tx.commit().map_err(|e| format!("commit: {e}"))?;
-    Ok(stats)
+    Ok(())
 }
 
 /// Drop a session's rows from both tables. The bigram table shares the msg
@@ -440,7 +490,9 @@ pub fn match_rows(conn: &Connection, tokens: &[String]) -> Result<Vec<IndexedRow
     let sql = format!(
         "SELECT rowid, path, record, fragment, ordinal, kind, fingerprint FROM msg WHERE {condition}"
     );
-    let mut stmt = conn.prepare(&sql).map_err(|e| format!("prepare match: {e}"))?;
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|e| format!("prepare match: {e}"))?;
     let rows = stmt
         .query_map(rusqlite::params_from_iter(values.iter()), |row| {
             Ok((
@@ -487,15 +539,20 @@ fn parse_kind(value: &str) -> SearchKind {
 pub fn texts_for(conn: &Connection, rowids: &[i64]) -> Result<Vec<String>, String> {
     let mut out = Vec::with_capacity(rowids.len());
     for chunk in rowids.chunks(500) {
-        let placeholders = (1..=chunk.len())
-            .map(|i| format!("?{i}"))
+        let positions = (1..=chunk.len())
+            .map(|i| format!("({i}, ?{i})"))
             .collect::<Vec<_>>()
             .join(", ");
-        let sql = format!("SELECT text FROM msg WHERE rowid IN ({placeholders})");
-        let mut stmt = conn.prepare(&sql).map_err(|e| format!("prepare text: {e}"))?;
-        let params: Vec<i64> = chunk.to_vec();
+        let sql = format!(
+            "WITH requested(pos, id) AS (VALUES {positions})
+             SELECT msg.text FROM requested JOIN msg ON msg.rowid = requested.id
+             ORDER BY requested.pos"
+        );
+        let mut stmt = conn
+            .prepare(&sql)
+            .map_err(|e| format!("prepare text: {e}"))?;
         let rows = stmt
-            .query_map(rusqlite::params_from_iter(params.iter()), |row| {
+            .query_map(rusqlite::params_from_iter(chunk), |row| {
                 row.get::<_, String>(0)
             })
             .map_err(|e| format!("query text: {e}"))?;
@@ -528,175 +585,4 @@ pub fn file_modified_at(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::time::Duration;
-
-    fn temp_db() -> (tempfile::TempDir, Connection) {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("fts.db");
-        let conn = Connection::open(&path).unwrap();
-        conn.execute_batch(
-            "CREATE TABLE files(path TEXT PRIMARY KEY, mtime INTEGER NOT NULL,
-                                size INTEGER NOT NULL, modified_at TEXT NOT NULL DEFAULT '');
-             CREATE VIRTUAL TABLE msg USING fts5(
-                 path UNINDEXED, session_id UNINDEXED, record UNINDEXED,
-                 fragment UNINDEXED, ordinal UNINDEXED, kind UNINDEXED,
-                 fingerprint UNINDEXED, text, tokenize='trigram');
-             CREATE VIRTUAL TABLE bi USING fts5(text, tokenize='unicode61', detail=none);",
-        )
-        .unwrap();
-        (dir, conn)
-    }
-
-    fn insert(conn: &Connection, path: &str, text: &str) {
-        let rowid: i64 = conn
-            .query_row("SELECT coalesce(max(rowid), 0) + 1 FROM msg", [], |row| {
-                row.get(0)
-            })
-            .unwrap();
-        conn.execute(
-            "INSERT INTO msg(rowid, path, session_id, record, fragment, ordinal, kind, fingerprint, text)
-             VALUES (?1, ?2, 's', 1, 1, 1, 'user', 'f', ?3)",
-            params![rowid, path, text],
-        )
-        .unwrap();
-        let grams = bigrams(text);
-        if !grams.is_empty() {
-            conn.execute(
-                "INSERT INTO bi(rowid, text) VALUES (?1, ?2)",
-                params![rowid, grams],
-            )
-            .unwrap();
-        }
-    }
-
-    fn paths(conn: &Connection, tokens: &[String]) -> Vec<String> {
-        let mut out: Vec<String> = match_rows(conn, tokens)
-            .unwrap()
-            .into_iter()
-            .map(|row| row.path)
-            .collect();
-        out.sort();
-        out.dedup();
-        out
-    }
-
-    #[test]
-    fn long_tokens_use_the_index() {
-        let (_dir, conn) = temp_db();
-        insert(&conn, "/a", "Figma 的使用指南里提到限流怎么处理");
-        insert(&conn, "/b", "无关内容");
-        assert_eq!(
-            paths(&conn, &["figma".into(), "限流".into()]),
-            vec!["/a".to_string()]
-        );
-    }
-
-    #[test]
-    fn short_tokens_fall_back_to_like() {
-        let (_dir, conn) = temp_db();
-        insert(&conn, "/a", "遇到限流怎么办");
-        insert(&conn, "/b", "没有别的问题");
-        assert_eq!(paths(&conn, &["限流".into()]), vec!["/a".to_string()]);
-    }
-
-    #[test]
-    fn like_escapes_wildcards() {
-        let (_dir, conn) = temp_db();
-        insert(&conn, "/a", "100% done");
-        insert(&conn, "/b", "100 done");
-        assert_eq!(paths(&conn, &["0%".into()]), vec!["/a".to_string()]);
-    }
-
-    #[test]
-    fn sync_skips_unchanged_files() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("session.jsonl");
-        fs::write(&file, "{\"type\":\"message\"}\n").unwrap();
-        let mtime = SystemTime::now() - Duration::from_secs(10);
-        let files = vec![(file, mtime)];
-        let (_db_dir, mut conn) = temp_db();
-        let mut noop = |_: usize, _: usize| {};
-        let first = sync(&mut conn, &files, dir.path(), false, &mut noop).unwrap();
-        let second = sync(&mut conn, &files, dir.path(), false, &mut noop).unwrap();
-        assert_eq!(first.indexed, 1);
-        assert_eq!(second.skipped, 1);
-    }
-
-    #[test]
-    fn sync_prunes_rows_for_deleted_files() {
-        let dir = tempfile::tempdir().unwrap();
-        let kept = dir.path().join("kept.jsonl");
-        let gone = dir.path().join("gone.jsonl");
-        fs::write(&kept, "{\"type\":\"message\"}\n").unwrap();
-        fs::write(&gone, "{\"type\":\"message\"}\n").unwrap();
-        let mtime = SystemTime::now() - Duration::from_secs(10);
-        let (_db_dir, mut conn) = temp_db();
-        let mut noop = |_: usize, _: usize| {};
-        let both = vec![(kept.clone(), mtime), (gone.clone(), mtime)];
-        sync(&mut conn, &both, dir.path(), false, &mut noop).unwrap();
-
-        fs::remove_file(&gone).unwrap();
-        let stats = sync(&mut conn, &[(kept, mtime)], dir.path(), false, &mut noop).unwrap();
-        assert_eq!(stats.pruned, 1);
-        let indexed: i64 = conn
-            .query_row("SELECT COUNT(*) FROM files", [], |row| row.get(0))
-            .unwrap();
-        assert_eq!(indexed, 1);
-    }
-
-    #[test]
-    fn match_rows_carry_position_metadata() {
-        let (_dir, conn) = temp_db();
-        insert(&conn, "/a", "遇到限流怎么办");
-        insert(&conn, "/b", "遇到限流怎么办");
-        let rows = match_rows(&conn, &["限流".into()]).unwrap();
-        assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0].kind, SearchKind::User);
-        assert_eq!(rows[0].fingerprint, "f");
-        assert_eq!(rows[0].record, 1);
-        assert_eq!(rows[0].ordinal, 1);
-        let texts = texts_for(&conn, &[rows[0].rowid]).unwrap();
-        assert_eq!(texts, vec!["遇到限流怎么办".to_string()]);
-    }
-
-    #[test]
-    fn match_rows_require_every_token() {
-        let (_dir, conn) = temp_db();
-        insert(&conn, "/a", "figma 限流处理");
-        insert(&conn, "/b", "figma 无关");
-        let rows = match_rows(&conn, &["figma".into(), "限流".into()]).unwrap();
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].path, "/a");
-    }
-
-    #[test]
-    fn two_character_chinese_uses_the_bigram_table() {
-        let (_dir, conn) = temp_db();
-        insert(&conn, "/a", "遇到限流怎么办");
-        insert(&conn, "/b", "没有别的问题");
-        // Overwrite the text so only the bigram table can still answer.
-        conn.execute("UPDATE msg SET text = 'x' WHERE path = '/a'", [])
-            .unwrap();
-        let rows = match_rows(&conn, &["限流".into()]).unwrap();
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].path, "/a");
-    }
-
-    #[test]
-    fn two_letter_latin_tokens_do_not_use_bigrams() {
-        let (_dir, conn) = temp_db();
-        insert(&conn, "/a", "the main domain");
-        // `ai` is a bigram of `main`; indexing it would turn every Latin
-        // substring into a false positive, so the table stays CJK-only.
-        let indexed: i64 = conn
-            .query_row("SELECT count(*) FROM bi WHERE bi MATCH '\"ai\"'", [], |row| {
-                row.get(0)
-            })
-            .unwrap();
-        assert_eq!(indexed, 0);
-        // The LIKE path still finds it, which is the intended behaviour.
-        assert_eq!(match_rows(&conn, &["ai".into()]).unwrap().len(), 1);
-    }
-}
+mod tests;

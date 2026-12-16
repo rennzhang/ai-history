@@ -65,8 +65,7 @@ impl ErrorType {
                  directory; retrying as-is will not help."
             }
             ErrorType::Conflict => {
-                "The reference matches several sessions: use the full session id \
-                 from `ai-history list -a -o id`."
+                "Choose an agent with --agent or pass the path from `ai-history list -a -o agent,id,path`."
             }
             ErrorType::Unavailable => {
                 "Run `ai-history doctor --format json` to see which dependency is missing."
@@ -132,7 +131,7 @@ impl CliError {
         let message = message.into();
         let kind = if is_not_found(&message) {
             ErrorType::NotFound
-        } else if message.starts_with("Ambiguous session id prefix") {
+        } else if message.starts_with("Ambiguous session id") {
             ErrorType::Conflict
         } else if is_param_error(&message) {
             ErrorType::ParamError
@@ -289,7 +288,7 @@ pub fn doctor() -> Result<Value, CliError> {
     let home = canonical_home();
     let mut session_roots = Vec::new();
     let mut session_files = 0usize;
-    let mut sessions: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut sessions = BTreeSet::new();
     let mut missing: Vec<String> = Vec::new();
 
     for agent in crate::config::active_agents() {
@@ -305,14 +304,16 @@ pub fn doctor() -> Result<Value, CliError> {
             if files.is_empty() && !Path::new(&root).exists() {
                 missing.push(format!("{} ({})", agent.id, root));
             }
-            let ids: BTreeSet<String> = files
+            let ids: BTreeSet<_> = files
                 .iter()
                 .map(|path| {
-                    agent
+                    let id = agent
                         .plugin
                         .session_id(path, &home)
-                        .filter(|id| !id.is_empty())
-                        .unwrap_or_else(|| path.to_string_lossy().to_string())
+                        .filter(|id| !id.is_empty());
+                    let parent = agent.plugin.parent_session_id(path);
+                    let anonymous_path = id.is_none().then(|| path.clone());
+                    (id, parent, anonymous_path)
                 })
                 .collect();
             session_files += files.len();
@@ -425,7 +426,10 @@ fn smoke_sample(
         if messages == 0 || turns < min_turns {
             continue;
         }
-        if best.as_ref().is_some_and(|(best_turns, _)| *best_turns >= turns) {
+        if best
+            .as_ref()
+            .is_some_and(|(best_turns, _)| *best_turns >= turns)
+        {
             continue;
         }
         // The same field resolution `list`/`get` use, so the probe cannot
@@ -436,10 +440,7 @@ fn smoke_sample(
             plugin,
             *mtime,
             home,
-            &[
-                crate::cli::Field::ModifiedAt,
-                crate::cli::Field::FileMtime,
-            ],
+            &[crate::cli::Field::ModifiedAt, crate::cli::Field::FileMtime],
             &crate::resolver::ResolveOpts::default(),
         );
         let field = |name: crate::cli::Field| fields.get(&name).cloned().unwrap_or_default();
@@ -495,11 +496,7 @@ pub fn smoke() -> Result<Value, CliError> {
     let mut sample = serde_json::Map::new();
     for agent_id in ["codex", "omp"] {
         let picked = smoke_sample(&files, &home, agent_id, 2).map_err(|detail| {
-            CliError::new(
-                ErrorType::Unavailable,
-                format!("smoke: {detail}"),
-                true,
-            )
+            CliError::new(ErrorType::Unavailable, format!("smoke: {detail}"), true)
         })?;
         checks.push(json!({
             "name": format!("read {agent_id} session"),
@@ -532,7 +529,10 @@ fn binary_path() -> String {
 fn root_dirs(patterns: &[String]) -> Vec<(String, Vec<String>)> {
     let mut roots: Vec<(String, Vec<String>)> = Vec::new();
     for pattern in patterns {
-        let cut = pattern.find(['*', '?', '[']).unwrap_or(pattern.len()).max(1);
+        let cut = pattern
+            .find(['*', '?', '['])
+            .unwrap_or(pattern.len())
+            .max(1);
         let root = pattern[..cut].trim_end_matches('/').to_string();
         match roots.iter_mut().find(|(dir, _)| *dir == root) {
             Some((_, list)) => list.push(pattern.clone()),

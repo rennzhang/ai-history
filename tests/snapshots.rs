@@ -5,7 +5,12 @@ fn ai_history() -> Command {
 }
 
 fn help_output(args: &[&str]) -> String {
-    let output = ai_history().args(args).assert().success().get_output().clone();
+    let output = ai_history()
+        .args(args)
+        .assert()
+        .success()
+        .get_output()
+        .clone();
     String::from_utf8(output.stdout).unwrap()
 }
 

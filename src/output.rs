@@ -226,46 +226,15 @@ fn output_pretty(sessions: &[Session], query: &str) {
             println!();
         }
 
-        let id = session
-            .fields
-            .get(&Field::Id)
-            .map(|v| v.as_str())
-            .unwrap_or("");
-        let agent = session
-            .fields
-            .get(&Field::Agent)
-            .map(|v| v.as_str())
-            .unwrap_or("");
-        let project = session
-            .fields
-            .get(&Field::Project)
-            .map(|v| v.as_str())
-            .unwrap_or("");
-        let cwd = session
-            .fields
-            .get(&Field::Cwd)
-            .map(|v| v.as_str())
-            .unwrap_or("");
-        let created = session
-            .fields
-            .get(&Field::CreatedAt)
-            .map(|v| v.as_str())
-            .unwrap_or("");
-        let modified = session
-            .fields
-            .get(&Field::ModifiedAt)
-            .map(|v| v.as_str())
-            .unwrap_or("");
-        let title = session
-            .fields
-            .get(&Field::Title)
-            .map(|v| v.as_str())
-            .unwrap_or("");
-        let prompt = session
-            .fields
-            .get(&Field::FirstPrompt)
-            .map(|v| v.as_str())
-            .unwrap_or("");
+        let field = |key| session.fields.get(&key).map(String::as_str).unwrap_or("");
+        let id = field(Field::Id);
+        let agent = field(Field::Agent);
+        let project = field(Field::Project);
+        let cwd = field(Field::Cwd);
+        let created = field(Field::CreatedAt);
+        let modified = field(Field::ModifiedAt);
+        let title = field(Field::Title);
+        let prompt = field(Field::FirstPrompt);
         let is_running = session
             .fields
             .get(&Field::Running)
@@ -326,11 +295,7 @@ fn output_pretty(sessions: &[Session], query: &str) {
         }
 
         // Matched excerpt when searching
-        let matched = session
-            .fields
-            .get(&Field::Matched)
-            .map(|v| v.as_str())
-            .unwrap_or("");
+        let matched = field(Field::Matched);
         if !matched.is_empty() {
             println!();
             let matched_text = if let Some(ref re) = highlight_re {
@@ -491,10 +456,10 @@ fn output_tsv(sessions: &[Session], fields: &[Field], query: &str) {
                 let val = session.fields.get(f).map(|v| v.as_str()).unwrap_or("");
                 let escaped = escape_tsv(val);
                 if is_tty {
-                    if *f == Field::Matched {
-                        if let Some(ref re) = highlight_re {
-                            return highlight_matches(&escaped, re);
-                        }
+                    if *f == Field::Matched
+                        && let Some(ref re) = highlight_re
+                    {
+                        return highlight_matches(&escaped, re);
                     }
                     colorize_field(f, &escaped)
                 } else {
@@ -583,11 +548,11 @@ fn output_jsonl(sessions: &[Session], fields: &[Field]) {
         let mut map = serde_json::Map::new();
         for field in fields {
             let val = session.fields.get(field).cloned().unwrap_or_default();
-            if matches!(*field, Field::Prompts | Field::Responses | Field::Messages) {
-                if let Ok(arr) = serde_json::from_str::<serde_json::Value>(&val) {
-                    map.insert(field.name().to_string(), arr);
-                    continue;
-                }
+            if matches!(*field, Field::Prompts | Field::Responses | Field::Messages)
+                && let Ok(arr) = serde_json::from_str::<serde_json::Value>(&val)
+            {
+                map.insert(field.name().to_string(), arr);
+                continue;
             }
             map.insert(field.name().to_string(), serde_json::Value::String(val));
         }
@@ -597,436 +562,8 @@ fn output_jsonl(sessions: &[Session], fields: &[Field]) {
     }
 }
 
-/// Get the color for a project field.
-pub fn project_field_color(field: &ProjectField) -> &'static str {
-    match field {
-        ProjectField::Project => GREEN,
-        ProjectField::ProjectRaw => DIM,
-        ProjectField::Cwd => MAGENTA,
-        ProjectField::SessionCount => BOLD,
-        ProjectField::Sessions => DIM,
-        ProjectField::Agents => CYAN,
-        ProjectField::LastModifiedAt | ProjectField::FirstCreatedAt => BLUE,
-    }
-}
-
-/// Colorize a project field value.
-fn colorize_project(field: &ProjectField, val: &str) -> String {
-    color::colorize(project_field_color(field), val)
-}
-
-/// Output project records in the requested format.
-pub fn output_projects(
-    records: &[std::collections::BTreeMap<ProjectField, String>],
-    fields: &[ProjectField],
-    format: &OutputFormat,
-) {
-    match format {
-        OutputFormat::Pretty | OutputFormat::Table => output_projects_table(records, fields),
-        OutputFormat::Tsv => output_projects_tsv(records, fields),
-        OutputFormat::Ltsv => output_projects_ltsv(records, fields),
-        OutputFormat::Json => output_projects_jsonl(records, fields),
-    }
-}
-
-fn output_projects_table(
-    records: &[std::collections::BTreeMap<ProjectField, String>],
-    fields: &[ProjectField],
-) {
-    let is_tty = color::use_color();
-
-    let rows: Vec<Vec<String>> = records
-        .iter()
-        .map(|record| {
-            fields
-                .iter()
-                .map(|f| {
-                    let val = record.get(f).map(|v| v.as_str()).unwrap_or("");
-                    sanitize_for_display(val)
-                })
-                .collect()
-        })
-        .collect();
-
-    let header: Vec<String> = fields.iter().map(|f| f.name().to_uppercase()).collect();
-    let mut all_rows = vec![header.clone()];
-    all_rows.extend(rows.iter().cloned());
-    let widths = compute_column_widths(&all_rows);
-    let colors: Vec<&str> = if is_tty {
-        fields.iter().map(|f| project_field_color(f)).collect()
-    } else {
-        Vec::new()
-    };
-
-    if is_tty {
-        println!("{}{}{}", DIM, format_columns(&header, &widths, &[]), RESET);
-    } else {
-        println!("{}", format_columns(&header, &widths, &[]));
-    }
-
-    for row in &rows {
-        println!("{}", format_columns(row, &widths, &colors));
-    }
-}
-
-fn output_projects_tsv(
-    records: &[std::collections::BTreeMap<ProjectField, String>],
-    fields: &[ProjectField],
-) {
-    let is_tty = color::use_color();
-    for record in records {
-        let values: Vec<String> = fields
-            .iter()
-            .map(|f| {
-                let val = record.get(f).map(|v| v.as_str()).unwrap_or("");
-                let escaped = escape_tsv(val);
-                if is_tty {
-                    colorize_project(f, &escaped)
-                } else {
-                    escaped
-                }
-            })
-            .collect();
-        println!("{}", values.join("\t"));
-    }
-}
-
-fn output_projects_ltsv(
-    records: &[std::collections::BTreeMap<ProjectField, String>],
-    fields: &[ProjectField],
-) {
-    for record in records {
-        let pairs: Vec<String> = fields
-            .iter()
-            .map(|f| {
-                let val = record.get(f).map(|v| v.as_str()).unwrap_or("");
-                format!("{}:{}", f.name(), escape_tsv(val))
-            })
-            .collect();
-        println!("{}", pairs.join("\t"));
-    }
-}
-
-fn output_projects_jsonl(
-    records: &[std::collections::BTreeMap<ProjectField, String>],
-    fields: &[ProjectField],
-) {
-    for record in records {
-        let mut map = serde_json::Map::new();
-        for field in fields {
-            let val = record.get(field).cloned().unwrap_or_default();
-            // sessions as JSON array
-            if *field == ProjectField::Sessions {
-                if let Ok(arr) = serde_json::from_str::<serde_json::Value>(&val) {
-                    map.insert(field.name().to_string(), arr);
-                    continue;
-                }
-            }
-            // session_count as number
-            if *field == ProjectField::SessionCount {
-                if let Ok(n) = val.parse::<u64>() {
-                    map.insert(
-                        field.name().to_string(),
-                        serde_json::Value::Number(n.into()),
-                    );
-                    continue;
-                }
-            }
-            map.insert(field.name().to_string(), serde_json::Value::String(val));
-        }
-        if let Ok(json) = serde_json::to_string(&map) {
-            println!("{}", json);
-        }
-    }
-}
-
-/// Get the color for a memory field.
-pub fn memory_field_color(field: &MemoryField) -> &'static str {
-    match field {
-        MemoryField::Agent => CYAN,
-        MemoryField::Project => GREEN,
-        MemoryField::Type => BOLD,
-        MemoryField::Name => "",
-        MemoryField::Description => DIM,
-        MemoryField::ModifiedAt | MemoryField::CreatedAt => BLUE,
-        MemoryField::Size | MemoryField::Lines => DIM,
-        MemoryField::FileName => "",
-        MemoryField::Path => MAGENTA,
-        MemoryField::Body => "",
-        MemoryField::Matched => YELLOW,
-    }
-}
-
-/// Colorize a memory field value.
-fn colorize_memory(field: &MemoryField, val: &str) -> String {
-    color::colorize(memory_field_color(field), val)
-}
-
-/// Output memory records in the requested format.
-pub fn output_memory(
-    records: &[std::collections::BTreeMap<MemoryField, String>],
-    fields: &[MemoryField],
-    format: &OutputFormat,
-    query: &str,
-) {
-    match format {
-        OutputFormat::Pretty | OutputFormat::Table => output_memory_table(records, fields, query),
-        OutputFormat::Tsv => output_memory_tsv(records, fields, query),
-        OutputFormat::Ltsv => output_memory_ltsv(records, fields),
-        OutputFormat::Json => output_memory_jsonl(records, fields),
-    }
-}
-
-fn output_memory_table(
-    records: &[std::collections::BTreeMap<MemoryField, String>],
-    fields: &[MemoryField],
-    query: &str,
-) {
-    let is_tty = color::use_color();
-    let highlight_re = if is_tty && !query.is_empty() {
-        Regex::new(&format!("(?i){}", query)).ok()
-    } else {
-        None
-    };
-
-    let rows: Vec<Vec<String>> = records
-        .iter()
-        .map(|record| {
-            fields
-                .iter()
-                .map(|f| {
-                    let val = record.get(f).map(|v| v.as_str()).unwrap_or("");
-                    sanitize_for_display(val)
-                })
-                .collect()
-        })
-        .collect();
-
-    let header: Vec<String> = fields.iter().map(|f| f.name().to_uppercase()).collect();
-    let mut all_rows = vec![header.clone()];
-    all_rows.extend(rows.iter().cloned());
-    let widths = compute_column_widths(&all_rows);
-    let colors: Vec<&str> = if is_tty {
-        fields.iter().map(|f| memory_field_color(f)).collect()
-    } else {
-        Vec::new()
-    };
-
-    if is_tty {
-        println!("{}{}{}", DIM, format_columns(&header, &widths, &[]), RESET);
-    } else {
-        println!("{}", format_columns(&header, &widths, &[]));
-    }
-
-    for row in &rows {
-        let formatted = format_columns(row, &widths, &colors);
-        if let Some(ref re) = highlight_re {
-            println!("{}", highlight_matches(&formatted, re));
-        } else {
-            println!("{}", formatted);
-        }
-    }
-}
-
-fn output_memory_tsv(
-    records: &[std::collections::BTreeMap<MemoryField, String>],
-    fields: &[MemoryField],
-    query: &str,
-) {
-    let is_tty = color::use_color();
-    let highlight_re = if is_tty && !query.is_empty() {
-        Regex::new(&format!("(?i){}", query)).ok()
-    } else {
-        None
-    };
-
-    for record in records {
-        let values: Vec<String> = fields
-            .iter()
-            .map(|f| {
-                let val = record.get(f).map(|v| v.as_str()).unwrap_or("");
-                let escaped = escape_tsv(val);
-                if is_tty {
-                    colorize_memory(f, &escaped)
-                } else {
-                    escaped
-                }
-            })
-            .collect();
-        let line = values.join("\t");
-        if let Some(ref re) = highlight_re {
-            println!("{}", highlight_matches(&line, re));
-        } else {
-            println!("{}", line);
-        }
-    }
-}
-
-fn output_memory_ltsv(
-    records: &[std::collections::BTreeMap<MemoryField, String>],
-    fields: &[MemoryField],
-) {
-    for record in records {
-        let pairs: Vec<String> = fields
-            .iter()
-            .map(|f| {
-                let val = record.get(f).map(|v| v.as_str()).unwrap_or("");
-                format!("{}:{}", f.name(), escape_tsv(val))
-            })
-            .collect();
-        println!("{}", pairs.join("\t"));
-    }
-}
-
-fn output_memory_jsonl(
-    records: &[std::collections::BTreeMap<MemoryField, String>],
-    fields: &[MemoryField],
-) {
-    for record in records {
-        let mut map = serde_json::Map::new();
-        for field in fields {
-            let val = record.get(field).cloned().unwrap_or_default();
-            map.insert(field.name().to_string(), serde_json::Value::String(val));
-        }
-        if let Ok(json) = serde_json::to_string(&map) {
-            println!("{}", json);
-        }
-    }
-}
+mod catalog;
+pub use catalog::*;
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::collections::BTreeMap;
-    use std::path::PathBuf;
-
-    fn make_session(fields: Vec<(Field, &str)>) -> Session {
-        let mut map = BTreeMap::new();
-        for (f, v) in fields {
-            map.insert(f, v.to_string());
-        }
-        Session {
-            path: PathBuf::from("/tmp/test.jsonl"),
-            fields: map,
-        }
-    }
-
-    #[test]
-    fn test_output_tsv_format() {
-        let sessions = vec![make_session(vec![
-            (Field::Agent, "claude"),
-            (Field::Project, "myapp"),
-        ])];
-        let fields = vec![Field::Agent, Field::Project];
-        output_tsv(&sessions, &fields, "");
-    }
-
-    #[test]
-    fn test_output_ltsv_format() {
-        let sessions = vec![make_session(vec![
-            (Field::Agent, "claude"),
-            (Field::Project, "myapp"),
-        ])];
-        let fields = vec![Field::Agent, Field::Project];
-        output_ltsv(&sessions, &fields);
-    }
-
-    #[test]
-    fn test_escape_tsv() {
-        assert_eq!(escape_tsv("hello"), "hello");
-        assert_eq!(escape_tsv("a\tb"), "a\\tb");
-        assert_eq!(escape_tsv("a\nb"), "a\\nb");
-        assert_eq!(escape_tsv("a\r\nb"), "a\\r\\nb");
-        // Backslashes pass through unchanged so non-path fields (title,
-        // transcript, …) appear verbatim to external consumers.
-        assert_eq!(escape_tsv("C:\\Users\\foo"), "C:\\Users\\foo");
-        assert_eq!(escape_tsv("line1\nline2\tcol"), "line1\\nline2\\tcol");
-    }
-
-    #[test]
-    fn test_escape_tsv_lossless_round_trip() {
-        // The lossless variant must be a true inverse of unescape_tsv for
-        // every input — including paths that look like escape sequences in
-        // their literal form (e.g. `/tmp/ai-history\tcase` where `\t` is two chars).
-        for s in [
-            "hello",
-            "a\tb",   // real TAB
-            "a\nb",   // real LF
-            "a\r\nb", // real CRLF
-            "a\\b",   // single backslash
-            "C:\\Users\\foo",
-            "/tmp/ai-history\\tcase/x", // literal `\t` in filename
-            "/path\\with\nmix\tof\\\\stuff",
-        ] {
-            let encoded = escape_tsv_lossless(s);
-            let decoded = unescape_tsv(&encoded);
-            assert_eq!(
-                decoded, s,
-                "round-trip failed: {:?} -> {:?} -> {:?}",
-                s, encoded, decoded
-            );
-        }
-    }
-
-    #[test]
-    fn test_unescape_tsv_basic() {
-        assert_eq!(unescape_tsv("hello"), "hello");
-        assert_eq!(unescape_tsv("a\\tb"), "a\tb");
-        assert_eq!(unescape_tsv("a\\nb"), "a\nb");
-        assert_eq!(unescape_tsv("a\\r\\nb"), "a\r\nb");
-        assert_eq!(unescape_tsv("a\\\\b"), "a\\b");
-        // Unknown escape sequence: backslash kept verbatim.
-        assert_eq!(unescape_tsv("a\\xb"), "a\\xb");
-        // Trailing lone backslash: kept.
-        assert_eq!(unescape_tsv("a\\"), "a\\");
-    }
-
-    #[test]
-    fn test_output_jsonl_prompts_as_array() {
-        let sessions = vec![make_session(vec![
-            (Field::Title, "fix-bug"),
-            (Field::Prompts, r#"["hello","world"]"#),
-        ])];
-        let fields = vec![Field::Title, Field::Prompts];
-        output_jsonl(&sessions, &fields);
-    }
-
-    #[test]
-    fn test_strip_ansi_plain_text() {
-        assert_eq!(strip_ansi("hello world"), "hello world");
-    }
-
-    #[test]
-    fn test_strip_ansi_csi_sequence() {
-        assert_eq!(strip_ansi("\x1b[31mred\x1b[0m"), "red");
-        assert_eq!(strip_ansi("\x1b[1;34mbold blue\x1b[0m"), "bold blue");
-    }
-
-    #[test]
-    fn test_strip_ansi_osc_sequence() {
-        // OSC with BEL terminator
-        assert_eq!(strip_ansi("\x1b]0;title\x07text"), "text");
-        // OSC with ST terminator
-        assert_eq!(strip_ansi("\x1b]0;title\x1b\\text"), "text");
-    }
-
-    #[test]
-    fn test_strip_ansi_c0_controls() {
-        // NUL, BEL, BS should be stripped; \n \r \t preserved
-        assert_eq!(strip_ansi("a\x00b\x07c\x08d"), "abcd");
-        assert_eq!(strip_ansi("a\nb\rc\td"), "a\nb\rc\td");
-    }
-
-    #[test]
-    fn test_strip_ansi_c1_controls() {
-        assert_eq!(strip_ansi("a\u{0080}b\u{009f}c"), "abc");
-    }
-
-    #[test]
-    fn test_sanitize_for_display_with_ansi() {
-        assert_eq!(
-            sanitize_for_display("\x1b[31mred\x1b[0m\nline2"),
-            "red line2"
-        );
-    }
-}
+mod tests;

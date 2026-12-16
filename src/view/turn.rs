@@ -126,71 +126,43 @@ pub(crate) fn group(lines: Vec<Numbered>) -> Vec<Turn> {
 pub(crate) fn collect(path: &Path, window: Window) -> Transcript {
     let plugin = agents::find_plugin_for_path(path);
     let mut buffer: VecDeque<Numbered> = VecDeque::new();
-    let mut turn = 0usize;
     let mut total_turns = 0usize;
-    let mut users_in_buffer = 0usize;
-    let mut head_taken = 0usize;
-    let mut trim_to_turn_start = false;
+    let bounded = plugin.has_compressed_segment(path);
+    let mut retained = 0;
+    let cost = |line: &Numbered| line.message.text.len() + size_of::<Numbered>();
 
     plugin.iter_messages(path, &mut |message| {
         if message.role == MessageRole::User {
-            turn += 1;
             total_turns += 1;
         }
-        let is_user = message.role == MessageRole::User;
-        let numbered = Numbered { turn, message };
+        // Keep counting turns after the selected window for the header.
         match window {
-            Window::All => buffer.push_back(numbered),
-            Window::Head(limit) => {
-                if head_taken < limit {
-                    head_taken += 1;
-                    buffer.push_back(numbered);
-                }
-            }
-            Window::Tail(limit) => {
-                buffer.push_back(numbered);
-                while buffer.len() > limit {
-                    buffer.pop_front();
-                }
-            }
-            Window::Turn(target) => {
-                // Only the requested turn is buffered; the scan still runs to
-                // the end because the meta header prints the session's total.
-                if turn == target {
-                    buffer.push_back(numbered);
-                }
-            }
-            Window::TurnsRange(..) => {
-                // Like `Window::Turn`, the scan runs to the end (the header
-                // needs the session's turn total), but only the range is kept.
-                if window.holds(turn) {
-                    buffer.push_back(numbered);
-                }
-            }
-            Window::Turns(limit) => {
-                buffer.push_back(numbered);
-                if is_user {
-                    users_in_buffer += 1;
-                }
-                while users_in_buffer > limit {
-                    if let Some(dropped) = buffer.pop_front() {
-                        if dropped.message.role == MessageRole::User {
-                            users_in_buffer -= 1;
-                            trim_to_turn_start = true;
-                        }
-                    }
-                }
-                if trim_to_turn_start {
-                    while buffer
-                        .front()
-                        .is_some_and(|n| n.message.role != MessageRole::User)
-                    {
-                        buffer.pop_front();
-                    }
-                }
-            }
+            Window::Head(limit) if buffer.len() >= limit => return true,
+            Window::Turn(target) if total_turns != target => return true,
+            Window::TurnsRange(..) if !window.holds(total_turns) => return true,
+            _ => {}
         }
-        true
+        let line = Numbered {
+            turn: total_turns,
+            message,
+        };
+        retained += cost(&line);
+        buffer.push_back(line);
+        // Evict complete turns, including leading assistant messages once
+        // the first user turn drops out of the window.
+        while let Some(first) = buffer.front() {
+            let discard = match window {
+                Window::Tail(limit) => buffer.len() > limit,
+                Window::Turns(limit) => total_turns > limit && first.turn <= total_turns - limit,
+                _ => false,
+            };
+            if !discard {
+                break;
+            }
+            retained -= cost(first);
+            buffer.pop_front();
+        }
+        !bounded || agents::compressed::within_budget(retained)
     });
 
     Transcript {
@@ -365,52 +337,64 @@ pub(crate) struct OutlineRow {
 pub(crate) fn outline(path: &Path) -> Vec<OutlineRow> {
     let plugin = agents::find_plugin_for_path(path);
     let mut rows: Vec<OutlineRow> = Vec::new();
+    let bounded = plugin.has_compressed_segment(path);
+    let mut retained = 0;
     plugin.iter_messages(path, &mut |message| {
         match message.role {
-            MessageRole::User => rows.push(OutlineRow {
-                number: rows.len() + 1,
-                ts: message.ts.filter(|ts| !ts.is_empty()),
-                user_chars: char_count(&message.text),
-                user_preview: flatten(&message.text, marks::OUTLINE_PREVIEW_CHARS),
-                ..OutlineRow::default()
-            }),
+            MessageRole::User => {
+                let row = OutlineRow {
+                    number: rows.len() + 1,
+                    ts: message.ts.filter(|ts| !ts.is_empty()),
+                    user_chars: char_count(&message.text),
+                    user_preview: flatten(&message.text, marks::OUTLINE_PREVIEW_CHARS),
+                    ..OutlineRow::default()
+                };
+                retained += size_of::<OutlineRow>() + row.user_preview.len();
+                rows.push(row);
+            }
             MessageRole::Assistant => {
                 // Anything before the first user message has no turn to
                 // belong to, exactly like the transcript's numbering.
                 if let Some(row) = rows.last_mut() {
                     row.assistant_messages += 1;
                     row.assistant_chars += char_count(&message.text);
-                    row.assistant_preview =
-                        flatten(&message.text, marks::OUTLINE_PREVIEW_CHARS);
+                    retained -= row.assistant_preview.len();
+                    row.assistant_preview = flatten(&message.text, marks::OUTLINE_PREVIEW_CHARS);
+                    retained += row.assistant_preview.len();
                 }
             }
         }
-        true
+        !bounded || agents::compressed::within_budget(retained)
     });
 
     let mut turn = 0usize;
     plugin.iter_search_records(
         path,
-        &mut crate::agents::entries::RecordVisitor::new(&mut |_record, fragment, kind, text, _fp| {
-            if kind == crate::agents::entries::SearchKind::User {
-                turn += 1;
-                return true;
-            }
-            // Only the first fragment of a record describes it, and only a
-            // tool-input record names a tool: the name a plugin visits first.
-            if fragment != 1 || kind != crate::agents::entries::SearchKind::ToolInput {
-                return true;
-            }
-            let Some(row) = turn.checked_sub(1).and_then(|i| rows.get_mut(i)) else {
-                return true;
-            };
-            let name = flatten(text, TOOL_NAME_CHARS);
-            match row.tools.iter_mut().find(|(known, _)| *known == name) {
-                Some((_, count)) => *count += 1,
-                None => row.tools.push((name, 1)),
-            }
-            true
-        }),
+        &mut crate::agents::entries::RecordVisitor::new(
+            &mut |_record, fragment, kind, text, _fp| {
+                if kind == crate::agents::entries::SearchKind::User {
+                    turn += 1;
+                    return true;
+                }
+                // Only the first fragment of a record describes it, and only a
+                // tool-input record names a tool: the name a plugin visits first.
+                if fragment != 1 || kind != crate::agents::entries::SearchKind::ToolInput {
+                    return true;
+                }
+                let Some(row) = turn.checked_sub(1).and_then(|i| rows.get_mut(i)) else {
+                    return true;
+                };
+                let name = flatten(text, TOOL_NAME_CHARS);
+                match row.tools.iter_mut().find(|(known, _)| *known == name) {
+                    Some((_, count)) => *count += 1,
+                    None => {
+                        retained += size_of::<(String, usize)>() + name.len();
+                        row.tools.push((name, 1));
+                    }
+                }
+                !bounded || agents::compressed::within_budget(retained)
+            },
+        ),
     );
     rows
 }

@@ -22,10 +22,10 @@ const SKIP_PREFIXES: &[&str] = &["[ai-dispatch]", "<file ", "<timestamp>"];
 /// Return the first human-meaningful line of a prompt, or `None` when the
 /// prompt carries no user text at all (for example an attachment-only turn).
 pub fn derive_from_prompt(prompt: &str) -> Option<String> {
-    if let Some(body) = block_body(prompt, "user_request") {
-        if let Some(line) = first_meaningful_line(body) {
-            return Some(line);
-        }
+    if let Some(body) = block_body(prompt, "user_request")
+        && let Some(line) = first_meaningful_line(body)
+    {
+        return Some(line);
     }
 
     let mut text = prompt.to_string();
@@ -79,7 +79,6 @@ fn strip_file_blocks(text: &str) -> String {
     out.push_str(rest);
     out
 }
-
 
 /// Leading wrappers that carry harness instructions or attachments rather than
 /// user content. Data, not a dependency on any one tool.
@@ -163,7 +162,10 @@ mod tests {
     #[test]
     fn strips_blocks_when_user_request_is_absent() {
         let prompt = "<t3_code_instructions>\nrules\n</t3_code_instructions>\n\n真实问题在这里\n";
-        assert_eq!(derive_from_prompt(prompt).as_deref(), Some("真实问题在这里"));
+        assert_eq!(
+            derive_from_prompt(prompt).as_deref(),
+            Some("真实问题在这里")
+        );
     }
 
     #[test]
@@ -197,7 +199,8 @@ mod tests {
 
     #[test]
     fn bare_tag_line_is_skipped() {
-        let prompt = "<user_request>\n</user_request>\n<runtime_info>x</runtime_info>\n真正的标题\n";
+        let prompt =
+            "<user_request>\n</user_request>\n<runtime_info>x</runtime_info>\n真正的标题\n";
         assert_eq!(derive_from_prompt(prompt).as_deref(), Some("真正的标题"));
     }
 }

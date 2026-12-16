@@ -1,6 +1,7 @@
 mod agy;
 pub(crate) mod claude;
 mod codex;
+pub(crate) use codex::compressed;
 pub(crate) mod common;
 mod copilot;
 mod cursor;
@@ -15,6 +16,10 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use common::{SessionBytes, mmap_file};
+
+pub type CandidateLine<'a> = dyn Fn(&[u8]) -> bool + Sync + 'a;
+pub type CandidateText<'a> = dyn Fn(entries::SearchKind, &str) -> bool + Sync + 'a;
+pub type CandidateReader = fn(&Path, &CandidateLine<'_>, &CandidateText<'_>) -> bool;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MessageRole {
@@ -189,8 +194,24 @@ pub trait AgentPlugin: Sync {
         None
     }
 
+    /// Later segments continue earlier ones even if an ancestor was repacked more recently.
+    fn segment_depth(&self, _path: &Path) -> usize {
+        0
+    }
+
+    fn is_compressed(&self, _path: &Path) -> bool {
+        false
+    }
+
+    fn has_compressed_segment(&self, path: &Path) -> bool {
+        self.is_compressed(path)
+    }
+
     /// Bytes used for full-text search. Defaults to mmapping `search_path`.
     fn session_bytes(&self, path: &Path) -> Option<SessionBytes> {
+        if self.is_compressed(path) {
+            return None;
+        }
         mmap_file(&self.search_path(path)).map(SessionBytes::Mmap)
     }
 
@@ -227,6 +248,12 @@ pub trait AgentPlugin: Sync {
     fn search_spans_files(&self, path: &Path) -> bool {
         let _ = path;
         false
+    }
+
+    /// An optional existence check for occurrence search. Include fragments
+    /// recovered from earlier files, and stop at the first matching text.
+    fn candidate_reader(&self) -> Option<CandidateReader> {
+        None
     }
 
     /// Searchable source records with structural kind and stable traversal order.
@@ -274,6 +301,26 @@ pub trait AgentPlugin: Sync {
     /// alone.
     fn search_texts_per_jsonl_line(&self) -> bool {
         false
+    }
+
+    fn match_stream(&self, path: &Path, pattern: &regex::bytes::Regex) -> Option<String> {
+        if !self.is_compressed(path) {
+            return None;
+        }
+        compressed::match_raw(path, pattern).unwrap_or_else(|error| {
+            compressed::warn(&error);
+            None
+        })
+    }
+
+    fn write_raw_content(&self, path: &Path, out: &mut dyn std::io::Write) -> std::io::Result<()> {
+        if self.is_compressed(path) {
+            return compressed::write_raw(path, out);
+        }
+        let text = self
+            .raw_content(path)
+            .ok_or_else(|| std::io::Error::other("unreadable session"))?;
+        out.write_all(text.as_bytes())
     }
 
     /// Raw session content for `ai-history get -f raw`.
@@ -353,13 +400,14 @@ pub trait AgentPlugin: Sync {
     }
 }
 
-/// Map of session id → pid (if known) for every running session of the
-/// built-in agents that can detect it.
-pub fn running_session_map() -> std::collections::HashMap<String, Option<u32>> {
+type RunningSessions = std::collections::HashMap<String, Option<u32>>;
+
+/// Only the owning agent can report a running session for an id.
+pub fn running_session_map() -> std::collections::HashMap<&'static str, RunningSessions> {
     all_plugins()
         .iter()
         .filter(|p| p.can_detect_running())
-        .flat_map(|p| p.running_sessions())
+        .map(|p| (p.id(), p.running_sessions().into_iter().collect()))
         .collect()
 }
 

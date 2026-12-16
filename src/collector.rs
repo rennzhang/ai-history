@@ -1,8 +1,7 @@
 use std::cmp::Ordering;
 use std::collections::hash_map::Entry;
 use std::collections::{BinaryHeap, HashMap, HashSet};
-use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::time::{Instant, SystemTime};
 
@@ -38,10 +37,80 @@ enum Subagents {
     Include,
 }
 
+/// Count one canonical copy per logical session in agent and project summaries.
+pub fn collect_files(limit: usize) -> Vec<(PathBuf, SystemTime)> {
+    prefer_canonical_copies(collect_candidates(limit), &agents::common::canonical_home())
+}
+
+/// Keep one copy per session for the query pass: the copy `list` and `get`
+/// would show for that id (the same [`copy_preference`] ranking the listing's
+/// dedup uses). Files without an id are all kept, exactly like the listing.
+pub fn prefer_canonical_copies(
+    files: Vec<(PathBuf, SystemTime)>,
+    home: &Path,
+) -> Vec<(PathBuf, SystemTime)> {
+    prefer_copies_where(files, home, |_| true)
+}
+
+pub fn prefer_copies_where(
+    files: Vec<(PathBuf, SystemTime)>,
+    home: &Path,
+    applies: impl Fn(&Path) -> bool + Sync,
+) -> Vec<(PathBuf, SystemTime)> {
+    let keys: Vec<_> = files
+        .par_iter()
+        .map(|(path, _)| {
+            if !applies(path) {
+                return None;
+            }
+            crate::session::SessionKey::read(path, home, None, "")
+        })
+        .collect();
+    let mut best: std::collections::HashMap<_, usize> = std::collections::HashMap::new();
+    for (index, key) in keys.iter().enumerate() {
+        let Some(key) = key else { continue };
+        match best.entry(key) {
+            std::collections::hash_map::Entry::Occupied(mut entry) => {
+                let current = &files[*entry.get()];
+                let candidate = &files[index];
+                if copy_preference(&candidate.0, candidate.1)
+                    > copy_preference(&current.0, current.1)
+                {
+                    entry.insert(index);
+                }
+            }
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(index);
+            }
+        }
+    }
+    let keep: std::collections::HashSet<usize> = best.into_values().collect();
+    files
+        .into_iter()
+        .enumerate()
+        .filter(|(index, _)| keys[*index].is_none() || keep.contains(index))
+        .map(|(_, file)| file)
+        .collect()
+}
+
+/// Preference among files that share a session id: a dedicated session file
+/// over a secondary record, then the deepest continuation, then mtime and path
+/// (for a stable choice). Shared by `list` and id lookups so both pick the
+/// same copy (e.g. a Gemini session migrated from .json to .jsonl).
+pub fn copy_preference(path: &Path, mtime: SystemTime) -> (bool, usize, SystemTime, &Path) {
+    let plugin = agents::find_plugin_for_path(path);
+    (
+        !plugin.is_secondary_record(path),
+        plugin.segment_depth(path),
+        mtime,
+        path,
+    )
+}
+
 /// Collect session files, sorted by mtime descending, limited to top N.
 /// Archived sessions are skipped when `--no-archived` is set, and subagent
 /// sessions unless `--subagents` is set.
-pub fn collect_files(limit: usize) -> Vec<(PathBuf, SystemTime)> {
+pub fn collect_candidates(limit: usize) -> Vec<(PathBuf, SystemTime)> {
     let subagents = if INCLUDE_SUBAGENTS.load(AtomicOrdering::Relaxed) {
         Subagents::Include
     } else {
@@ -54,7 +123,7 @@ pub fn collect_files(limit: usize) -> Vec<(PathBuf, SystemTime)> {
     )
 }
 
-/// Like `collect_files`, but always includes archived and subagent sessions
+/// Like `collect_candidates`, but always includes archived and subagent sessions
 /// (for lookups of an explicit session reference).
 pub fn collect_all_files(limit: usize) -> Vec<(PathBuf, SystemTime)> {
     collect(limit, false, Subagents::Include)
@@ -83,54 +152,15 @@ fn collect(
     let debug = color::is_debug();
     let t0 = if debug { Some(Instant::now()) } else { None };
 
-    // (plugin, pattern, whether matches must be checked to map back to the plugin)
-    let patterns: Vec<(&'static dyn AgentPlugin, String, bool)> = config::active_agents()
-        .flat_map(|agent| {
-            let subagent_patterns = if subagents == Subagents::Include {
-                agent.subagent_patterns.as_slice()
-            } else {
-                &[]
-            };
-            agent
-                .glob_patterns
-                .iter()
-                .map(move |pattern| {
-                    (
-                        agent.plugin,
-                        pattern.clone(),
-                        agent.unattributed_patterns.contains(pattern),
-                    )
-                })
-                .chain(
-                    subagent_patterns
-                        .iter()
-                        .map(move |pattern| (agent.plugin, pattern.clone(), false)),
-                )
-        })
-        .collect();
-
-    let per_pattern: Vec<Vec<PathBuf>> = patterns
-        .par_iter()
-        .map(|(_, pattern, _)| {
-            glob::glob(pattern)
-                .map(|entries| entries.flatten().collect::<Vec<_>>())
-                .unwrap_or_default()
-        })
-        .collect();
-
-    if debug {
-        for ((_, pattern, _), paths) in patterns.iter().zip(per_pattern.iter()) {
-            eprintln!("[debug] glob {:>5} files  {}", paths.len(), pattern);
-        }
-    }
+    let patterns = discovery_patterns(subagents);
+    let per_pattern = discover(&patterns, debug);
 
     // Container files (e.g. SQLite databases) expand into virtual sessions
     // that already carry their own mtime; plain files are stat'ed below.
     // The same session in several containers (e.g. a backup database) is
     // listed once, from the most recently updated copy.
     let mut expanded: HashSet<PathBuf> = HashSet::new();
-    let mut virtual_entries: HashMap<(&'static str, OsString), (PathBuf, SystemTime)> =
-        HashMap::new();
+    let mut virtual_entries: HashMap<_, (PathBuf, SystemTime)> = HashMap::new();
     let per_pattern: Vec<Vec<PathBuf>> = patterns
         .iter()
         .zip(per_pattern)
@@ -148,15 +178,19 @@ fn collect(
                     Some(sessions) => {
                         for (session, mtime) in sessions {
                             // An unowned copy must not win over a good one.
-                            if !owned(&session)
+                            let Some(owner) = config::find_agent_for_path(&session) else {
+                                continue;
+                            };
+                            if owner.plugin.id() != plugin.id()
                                 || (exclude_archived && plugin.is_archived(&session))
                                 || (hide_subagent_rows && plugin.is_subagent(&session))
                             {
                                 continue;
                             }
                             let key = (
-                                plugin.id(),
+                                owner.id.as_str(),
                                 session.file_name().unwrap_or_default().to_owned(),
+                                plugin.parent_session_id(&session).unwrap_or_default(),
                             );
                             match virtual_entries.entry(key) {
                                 Entry::Occupied(mut e) => {
@@ -178,8 +212,9 @@ fn collect(
         })
         .collect();
 
-    let all_paths: HashSet<PathBuf> = per_pattern.into_iter().flatten().collect();
+    let mut all_paths: HashSet<PathBuf> = per_pattern.into_iter().flatten().collect();
     let unique_count = all_paths.len();
+    remove_redundant_copies(&mut all_paths);
 
     // Parallel stat. The plugin the file is attributed to decides the
     // session's mtime (e.g. Copilot's events.jsonl is newer than the
@@ -188,11 +223,8 @@ fn collect(
     let mut entries: Vec<(PathBuf, SystemTime)> = all_paths
         .into_par_iter()
         .filter_map(|path| {
-            let plugin = config::find_plugin_for_path(&path);
-            // No active owner (e.g. a file attributed to a disabled agent):
-            // it could not be parsed, and disabled agents stay hidden.
-            if plugin.id() == agents::unknown_plugin().id()
-                || (exclude_archived && plugin.is_archived(&path))
+            let plugin = config::find_agent_for_path(&path)?.plugin;
+            if (exclude_archived && plugin.is_archived(&path))
                 || (hide_subagents && plugin.is_subagent(&path))
             {
                 return None;
@@ -218,6 +250,53 @@ fn collect(
         );
     }
 
+    newest_entries(entries, limit)
+}
+
+// Resolve duplicate encodings before applying the scan limit. Only compare
+// files discovered for the same configured agent. A not-yet-written plain
+// header must not hide the existing compressed conversation.
+fn remove_redundant_copies(paths: &mut HashSet<PathBuf>) {
+    let home = agents::common::canonical_home();
+    let mut skip = Vec::new();
+    for packed in paths
+        .iter()
+        .filter(|p| p.extension().is_some_and(|ext| ext == "zst"))
+    {
+        let plain = packed.with_extension("");
+        if !paths.contains(&plain) {
+            continue;
+        }
+        let Some(owner) = config::find_agent_for_path(packed) else {
+            continue;
+        };
+        let plugin = owner.plugin;
+        if !plugin.is_compressed(packed)
+            || config::find_agent_for_path(&plain).is_none_or(|a| a.id != owner.id)
+        {
+            continue;
+        }
+        let Some(key) = crate::session::SessionKey::read(packed, &home, None, "") else {
+            continue;
+        };
+        match crate::session::SessionKey::read(&plain, &home, None, "") {
+            Some(other) if other == key => {
+                if agents::compressed::prefer_packed(&plain, packed) {
+                    skip.push(plain);
+                } else {
+                    skip.push(packed.clone());
+                }
+            }
+            None => skip.push(plain),
+            _ => {}
+        }
+    }
+    for path in skip {
+        paths.remove(&path);
+    }
+}
+
+fn newest_entries(entries: Vec<(PathBuf, SystemTime)>, limit: usize) -> Vec<(PathBuf, SystemTime)> {
     // No limit: sort and return all
     if limit == 0 || limit >= entries.len() {
         let mut sorted = entries;
@@ -261,4 +340,52 @@ fn collect(
     let mut result: Vec<_> = heap.into_iter().map(|e| (e.path, e.mtime)).collect();
     result.sort_by(newest_first);
     result
+}
+
+type Pattern = (&'static dyn AgentPlugin, String, bool);
+
+fn discovery_patterns(subagents: Subagents) -> Vec<Pattern> {
+    // (plugin, pattern, whether matches must be checked to map back to the plugin)
+    config::active_agents()
+        .flat_map(|agent| {
+            let subagent_patterns = if subagents == Subagents::Include {
+                agent.subagent_patterns.as_slice()
+            } else {
+                &[]
+            };
+            agent
+                .glob_patterns
+                .iter()
+                .map(move |pattern| {
+                    (
+                        agent.plugin,
+                        pattern.clone(),
+                        agent.unattributed_patterns.contains(pattern),
+                    )
+                })
+                .chain(
+                    subagent_patterns
+                        .iter()
+                        .map(move |pattern| (agent.plugin, pattern.clone(), false)),
+                )
+        })
+        .collect()
+}
+
+fn discover(patterns: &[Pattern], debug: bool) -> Vec<Vec<PathBuf>> {
+    let per_pattern: Vec<Vec<PathBuf>> = patterns
+        .par_iter()
+        .map(|(_, pattern, _)| {
+            glob::glob(pattern)
+                .map(|entries| entries.flatten().collect::<Vec<_>>())
+                .unwrap_or_default()
+        })
+        .collect();
+
+    if debug {
+        for ((_, pattern, _), paths) in patterns.iter().zip(per_pattern.iter()) {
+            eprintln!("[debug] glob {:>5} files  {}", paths.len(), pattern);
+        }
+    }
+    per_pattern
 }

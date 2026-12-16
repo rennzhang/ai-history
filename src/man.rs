@@ -13,24 +13,48 @@ pub const EXAMPLES: &[(&str, &str)] = &[
         "ai-history search \"auth\"",
         "Show matching passages in the current directory",
     ),
-    ("ai-history list -a -q \"auth\"", "Search across all sessions"),
-    ("ai-history list -a --since 3d", "Sessions from the last 3 days"),
+    (
+        "ai-history list -a -q \"auth\"",
+        "Search across all sessions",
+    ),
+    (
+        "ai-history list -a --since 3d",
+        "Sessions from the last 3 days",
+    ),
     (
         "ai-history list -o agent,title,id --tsv",
         "Custom fields in TSV format",
     ),
     ("ai-history get", "Show the latest session transcript"),
-    ("ai-history get -q \"OAuth\"", "Show the latest matching session"),
-    ("ai-history get -i", "Interactively select and show a session"),
+    (
+        "ai-history get -q \"OAuth\"",
+        "Show the latest matching session",
+    ),
+    (
+        "ai-history get -i",
+        "Interactively select and show a session",
+    ),
     ("ai-history resume", "Resume the latest matching session"),
-    ("ai-history resume -i", "Browse sessions with fzf/sk and resume"),
+    (
+        "ai-history resume -i",
+        "Browse sessions with fzf/sk and resume",
+    ),
     (
         "ai-history resume -- --dry-run",
         "Pass extra args to the agent command",
     ),
-    ("ai-history projects", "List all known projects with session counts"),
-    ("ai-history memory", "List agent memory and instruction files"),
-    ("ai-history agents", "List supported agents with session counts"),
+    (
+        "ai-history projects",
+        "List all known projects with session counts",
+    ),
+    (
+        "ai-history memory",
+        "List agent memory and instruction files",
+    ),
+    (
+        "ai-history agents",
+        "List supported agents with session counts",
+    ),
 ];
 
 /// Generate all man pages to `w`. If `subcommand` is Some, generate only that one.

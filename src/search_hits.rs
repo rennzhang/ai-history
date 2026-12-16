@@ -1,5 +1,8 @@
 //! Occurrence-oriented search. The session pipeline remains an early-exit
 //! filter for list/get/resume; only this command enumerates all occurrences.
+mod indexed;
+mod scan;
+
 use std::io::IsTerminal;
 
 use regex::Regex;
@@ -20,6 +23,8 @@ pub(crate) struct SearchHit {
     pub agent: String,
     pub project: String,
     pub id: String,
+    #[serde(skip)]
+    child: bool,
     pub modified_at: String,
     pub title: String,
     pub text_index: usize,
@@ -98,13 +103,12 @@ pub fn run(
             '\\' | '.' | '^' | '$' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|'
         )
     });
-    let indexed =
-        args.index && !looks_like_regex && (filter.all_words || tokens.len() == 1);
+    let indexed = args.index && !looks_like_regex && (filter.all_words || tokens.len() == 1);
     if args.index && !indexed {
         eprintln!("[index] regex or multi-word query; scanning files instead");
     }
     if indexed {
-        let hits = run_indexed(&args, &filter, &query, &tokens, &pattern, &kinds)?;
+        let hits = indexed::run_indexed(&args, &filter, &query, &tokens, &pattern, &kinds)?;
         return finish(hits, args, kinds, ia, &filter);
     }
     let params = PipelineParams {
@@ -133,32 +137,7 @@ pub fn run(
         running: filter.running,
         require_resume_cmd: false,
     };
-    let mut sessions = pipeline::run_pipeline(&params)?.sessions;
-    sessions.sort_by(|a, b| {
-        b.fields
-            .get(&Field::ModifiedAt)
-            .cmp(&a.fields.get(&Field::ModifiedAt))
-            .then_with(|| a.fields.get(&Field::Path).cmp(&b.fields.get(&Field::Path)))
-    });
-    let mut hits = Vec::new();
-    for session in sessions {
-        let remaining = if args.max_matches == 0 {
-            usize::MAX
-        } else {
-            args.max_matches.saturating_sub(hits.len())
-        };
-        if remaining == 0 {
-            break;
-        }
-        collect_session_hits(
-            &session,
-            &pattern,
-            &kinds,
-            remaining,
-            args.snippet_length as usize,
-            &mut hits,
-        );
-    }
+    let hits = scan::search(&params, &pattern, &kinds, &args)?;
     finish(hits, args, kinds, ia, &filter)
 }
 fn collect_session_hits(
@@ -185,6 +164,10 @@ fn collect_session_hits(
                 agent: field(Field::Agent),
                 project: field(Field::Project),
                 id: field(Field::Id),
+                child: session
+                    .fields
+                    .get(&Field::ParentId)
+                    .is_some_and(|id| !id.is_empty()),
                 modified_at: field(Field::ModifiedAt),
                 title: field(Field::Title),
                 text_index: index,
@@ -203,221 +186,6 @@ fn collect_session_hits(
             });
         },
     );
-}
-
-/// Search the disposable FTS cache: pick candidate files there, then run the
-/// normal occurrence scan on those files only. Positions and snippets stay
-/// identical to a full scan because the final match is still done on the file.
-fn run_indexed(
-    args: &MatchSearchArgs,
-    filter: &FilterArgs,
-    query: &str,
-    tokens: &[String],
-    pattern: &Regex,
-    kinds: &[SearchKind],
-) -> Result<Vec<SearchHit>, String> {
-    let home = agents::common::canonical_home();
-    let filters = filter.to_filters();
-    let since = filter.since_time()?;
-    let until = filter.until_time()?;
-
-    // Files the current filters select. The cache is global, so this list is
-    // also what scopes the query answer below.
-    let files = {
-        let params = PipelineParams {
-            resolve_fields: vec![Field::Path],
-            resolve_opts: ResolveOpts::new("", 0, 0),
-            filters: filters.clone(),
-            title_re: None,
-            all_words: false,
-            since,
-            until,
-            query: String::new(),
-            search_mode: crate::cli::SearchMode::Text,
-            sort_field: Field::ModifiedAt,
-            sort_order: SortOrder::Desc,
-            collect_limit: filter.scan,
-            canonical_first: true,
-            running: filter.running,
-            require_resume_cmd: false,
-        };
-        pipeline::run_pipeline(&params)?
-            .sessions
-            .into_iter()
-            .filter_map(|session| {
-                let path = std::path::PathBuf::from(session.fields.get(&Field::Path)?);
-                let mtime = std::fs::metadata(&path).ok()?.modified().ok()?;
-                Some((path, mtime))
-            })
-            .collect::<Vec<_>>()
-    };
-
-    let mut conn = crate::fts::open()?;
-    if args.reindex {
-        eprintln!("[index] rebuilding {} files…", files.len());
-    }
-    let stats = crate::fts::sync(&mut conn, &files, &home, args.reindex, &mut |done, all| {
-        if done % 1000 == 0 {
-            eprintln!("[index] {done}/{all}");
-        }
-    })?;
-    eprintln!(
-        "[index] {} indexed, {} unchanged, {} pruned",
-        stats.indexed, stats.skipped, stats.pruned
-    );
-
-    // The cache is global, so the query answer may reach past this run's scope.
-    // One scan collects every matching record's metadata; texts are fetched
-    // later, and only for records that end up printed.
-    let mut by_path: std::collections::HashMap<String, Vec<crate::fts::IndexedRow>> =
-        std::collections::HashMap::new();
-    for row in crate::fts::match_rows(&conn, tokens)? {
-        by_path.entry(row.path.clone()).or_default().push(row);
-    }
-    let opts = ResolveOpts::new(query, 500, 50).with_search_mode(filter.search_mode());
-    let wanted = vec![
-        Field::Path,
-        Field::Agent,
-        Field::Project,
-        Field::Cwd,
-        Field::Id,
-        Field::ModifiedAt,
-        Field::Title,
-    ];
-    // The cache holds record/fragment/fingerprint for user and assistant text
-    // only. Any other kind still needs the file, so fall back to the scanner.
-    let indexed = kinds
-        .iter()
-        .all(|k| matches!(k, SearchKind::User | SearchKind::Assistant));
-    let times = crate::fts::file_modified_at(&conn)?;
-    let mut candidates: Vec<(std::path::PathBuf, std::time::SystemTime, String)> = files
-        .iter()
-        .filter(|(_, mtime)| !since.is_some_and(|s| *mtime < s) && !until.is_some_and(|u| *mtime > u))
-        .map(|(path, mtime)| {
-            let key = path.to_string_lossy().to_string();
-            let modified_at = times.get(&key).cloned().unwrap_or_default();
-            (path.clone(), *mtime, modified_at)
-        })
-        .collect();
-    // Newest session first, by the same key the scanner sorts on.
-    candidates.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
-
-    let mut hits = Vec::new();
-    for (path, mtime, _) in candidates {
-        let remaining = if args.max_matches == 0 {
-            usize::MAX
-        } else {
-            args.max_matches.saturating_sub(hits.len())
-        };
-        if remaining == 0 {
-            break;
-        }
-        // Ask the cache first: resolving a session's fields means reading its
-        // header, and most candidates never contribute a hit.
-        let path_str = path.to_string_lossy().to_string();
-        let mut rows = if indexed {
-            by_path.remove(&path_str).unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-        if indexed {
-            if rows.is_empty() {
-                continue;
-            }
-            rows.sort_by_key(|row| (row.record, row.fragment));
-            rows.truncate(remaining.saturating_mul(8).max(64));
-            let rowids: Vec<i64> = rows.iter().map(|row| row.rowid).collect();
-            let texts = crate::fts::texts_for(&conn, &rowids)?;
-            for (row, text) in rows.iter_mut().zip(texts) {
-                row.text = text;
-            }
-        }
-        let plugin = agents::find_plugin_for_path(&path);
-        let fields = crate::resolver::resolve_fields_with_mmap(
-            &path, plugin, mtime, &home, &wanted, &opts, None,
-        );
-        if !crate::cli::FieldFilter::matches_all(&filters, &fields) {
-            continue;
-        }
-        let session = crate::session::Session { path, fields };
-        if indexed {
-            emit_indexed_hits(
-                &session,
-                rows,
-                pattern,
-                kinds,
-                remaining,
-                args.snippet_length as usize,
-                &mut hits,
-            );
-        } else {
-            collect_session_hits(
-                &session,
-                pattern,
-                kinds,
-                remaining,
-                args.snippet_length as usize,
-                &mut hits,
-            );
-        }
-    }
-    Ok(hits)
-}
-
-/// Answer hits from the cache alone. Positions and snippets are identical to a
-/// file scan because the stored record text, record number and rolling
-/// fingerprint are the same values the scanner would recompute.
-#[allow(clippy::too_many_arguments)]
-fn emit_indexed_hits(
-    session: &crate::session::Session,
-    rows: Vec<crate::fts::IndexedRow>,
-    pattern: &Regex,
-    kinds: &[SearchKind],
-    limit: usize,
-    snippet_length: usize,
-    hits: &mut Vec<SearchHit>,
-) {
-    let field = |f| session.fields.get(&f).cloned().unwrap_or_default();
-    let mut count = 0;
-    for row in rows {
-        if count >= limit {
-            break;
-        }
-        if !kinds.is_empty() && !kinds.contains(&row.kind) {
-            continue;
-        }
-        let (match_text, offset) = crate::title::strip_leading_injected(&row.text);
-        for m in pattern.find_iter(match_text) {
-            if count >= limit {
-                break;
-            }
-            let (start, end) = (m.start() + offset, m.end() + offset);
-            let loc = Location::new(row.record, row.fragment, start, end, &row.fingerprint);
-            let (snippet, snippet_match) = snippet(&row.text, start, end, snippet_length);
-            hits.push(SearchHit {
-                path: field(Field::Path),
-                agent: field(Field::Agent),
-                project: field(Field::Project),
-                id: field(Field::Id),
-                modified_at: field(Field::ModifiedAt),
-                title: field(Field::Title),
-                text_index: row.ordinal,
-                match_start: start,
-                match_end: end,
-                snippet,
-                kind: row.kind,
-                position: loc.to_string(),
-                context: context_header(
-                    &field(Field::Agent),
-                    &field(Field::Project),
-                    &field(Field::ModifiedAt),
-                    &field(Field::Title),
-                ),
-                snippet_match,
-            });
-            count += 1;
-        }
-    }
 }
 
 fn finish(
@@ -449,7 +217,6 @@ fn finish(
     print_hits(&hits, &args);
     Ok(())
 }
-
 
 fn kind_rank(kind: &SearchKind) -> u8 {
     match kind {
@@ -555,14 +322,14 @@ fn snippet(text: &str, start: usize, end: usize, limit: usize) -> (String, Optio
 /// Session heading of one result block, shared by TTY output and the
 /// `context` field. Session text is untrusted, so the parts are sanitized to
 /// a single line first.
-pub(crate) fn context_header(
-    agent: &str,
-    project: &str,
-    modified_at: &str,
-    title: &str,
-) -> String {
+pub(crate) fn context_header(agent: &str, project: &str, modified_at: &str, title: &str) -> String {
     let part = crate::output::sanitize_for_display;
-    crate::view::marks::context_header(&part(agent), &part(project), &part(modified_at), &part(title))
+    crate::view::marks::context_header(
+        &part(agent),
+        &part(project),
+        &part(modified_at),
+        &part(title),
+    )
 }
 
 /// Shortest unambiguous id prefix printed in a result block.
@@ -586,14 +353,29 @@ fn heading(hit: &SearchHit) -> String {
     }
 }
 
-/// What `ai-history get` needs to open this occurrence: the id when the
-/// session has one, else the log path itself.
-fn open_target(hit: &SearchHit) -> &str {
-    if hit.id.is_empty() {
-        &hit.path
-    } else {
-        &hit.id
+/// The matching file may share an id with an agent outside this search.
+/// A path disambiguates siblings and carries the host for remote hits.
+fn expand_hint(hit: &SearchHit) -> String {
+    let by_path = !agents::common::is_safe_cli_id(&hit.id)
+        || hit.child
+        || crate::remote::parse_remote_path(&hit.path).is_some();
+    let target = if by_path { &hit.path } else { &hit.id };
+    let quote = |value: &str| {
+        if value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_-./".contains(&b))
+        {
+            value.to_string()
+        } else {
+            crate::resolver::shell_quote(value)
+        }
+    };
+    let mut hint = crate::view::marks::expand_hint(&quote(target), &hit.position);
+    if !by_path && !hit.agent.is_empty() {
+        hint.push_str(" --agent ");
+        hint.push_str(&quote(&hit.agent));
     }
+    hint
 }
 
 fn print_hits(hits: &[SearchHit], args: &MatchSearchArgs) {
@@ -709,15 +491,7 @@ fn pretty_hit(hit: &SearchHit, new_session: bool, colored: bool, verbose: bool) 
         )
         .unwrap();
     }
-    writeln!(
-        out,
-        "  {}",
-        style(
-            DIM,
-            &crate::view::marks::expand_hint(open_target(hit), &hit.position)
-        )
-    )
-    .unwrap();
+    writeln!(out, "  {}", style(DIM, &expand_hint(hit))).unwrap();
     out
 }
 
@@ -725,19 +499,17 @@ fn highlighted_snippet(text: &str, span: Option<[usize; 2]>, colored: bool) -> S
     if colored {
         // Remote data may be old or malformed. Never slice unchecked offsets
         // and never guess the match by searching a truncated excerpt again.
-        if let Some([start, end]) = span {
-            if start < end {
-                if let (Some(before), Some(matched), Some(after)) =
-                    (text.get(..start), text.get(start..end), text.get(end..))
-                {
-                    return format!(
-                        "{}{}{}",
-                        display_text(before),
-                        color::colorize(BOLD_YELLOW, &display_text(matched)),
-                        display_text(after)
-                    );
-                }
-            }
+        if let Some([start, end]) = span
+            && start < end
+            && let (Some(before), Some(matched), Some(after)) =
+                (text.get(..start), text.get(start..end), text.get(end..))
+        {
+            return format!(
+                "{}{}{}",
+                display_text(before),
+                color::colorize(BOLD_YELLOW, &display_text(matched)),
+                display_text(after)
+            );
         }
     }
     display_text(text)
@@ -837,11 +609,19 @@ mod tests {
         assert!(!plain.contains('\x1b'));
         assert!(plain.starts_with("claude  app  2026-09-28 12:00  Find auth\n"));
         assert!(plain.contains("\n  one · user · needle\n"));
-        assert!(plain.contains("\n  └ 展开：ai-history get one --at test-position -C 3\n"));
+        assert!(
+            plain.contains(
+                "\n  └ 展开：ai-history get one --at test-position -C 3 --agent claude\n"
+            )
+        );
         let verbose = pretty_hit(&hit, true, false, true);
         assert!(verbose.contains("\n  /tmp/a\n"));
         assert!(verbose.contains("\n  text #1  bytes 0..6\n"));
-        assert!(verbose.contains("\n  └ 展开：ai-history get one --at test-position -C 3\n"));
+        assert!(
+            verbose.contains(
+                "\n  └ 展开：ai-history get one --at test-position -C 3 --agent claude\n"
+            )
+        );
         let styled_verbose = pretty_hit(&hit, true, true, true);
         assert!(styled_verbose.contains(&format!("{DIM}text #1  bytes 0..6")));
         assert!(!pretty_hit(&hit, false, true, false).contains("claude  app"));

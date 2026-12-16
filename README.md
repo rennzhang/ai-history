@@ -20,9 +20,9 @@ Run these commands in your project. Replace `SESSION_ID` with an ID from the lis
 Prebuilt binaries are available for macOS and Linux on arm64 and x86-64. You need Git, Bash and curl. No Rust toolchain or agent framework is required.
 
 ```sh
-git clone --depth 1 --branch v0.6.2 https://github.com/rennzhang/ai-history.git
+git clone --depth 1 --branch v0.7.0 https://github.com/rennzhang/ai-history.git
 cd ai-history
-bash scripts/install.sh --version v0.6.2
+bash scripts/install.sh --version v0.7.0
 export PATH="$HOME/.local/bin:$PATH"
 ai-history --version
 ai-history doctor --format json
@@ -42,20 +42,23 @@ ai-history --version
 ai-history doctor --format json
 ```
 
-To build without installing, run `cargo build --release --locked`. Keep development builds separate if you already installed a release of the same version. The installer rejects a different executable under an existing version.
+To build from source, use Rust 1.89 or later and run `cargo build --release --locked`. Keep development builds separate if you already installed a release of the same version. The installer rejects a different executable under an existing version.
 
 ## How to read a long session
 
-- Start with `get SESSION_ID --outline`. Each line includes a turn number and previews of the question and answer. A turn begins with a user message.
+- Start with `get SESSION_ID --outline`. Each line includes a turn number and previews of the question and answer. A turn begins with a user message. Codex can record a delegated task as user input, so turn counts include those tasks.
 - Read a range with `get SESSION_ID --from-turn 4 --to-turn 6 --md`. Add `--full` only when you need the complete text of the selected turns.
 - For scripts, use `--json`. List, search and transcript results are JSON Lines. A record with `type: "diagnostic"` describes omitted output and how to retrieve it. A single message can exceed `--budget`. Check `budget_exceeded` before forwarding results.
+- If a session ID or prefix matches several sessions, narrow it with `--agent` or use the full session path. Search results include the path and a position for `get --at`.
 - Search covers user and assistant messages by default. Use `--kind tool-input,tool-output` only when needed. Tool records may contain credentials or private content.
 
 ## Agents and privacy
 
-Run `ai-history agents` to see the providers detected locally. Parsers include Claude Code, Codex, Gemini CLI, Cursor, GitHub Copilot CLI, Antigravity CLI, Grok CLI, OpenCode and OMP. Available metadata varies by provider. Codex Desktop histories may span several files. Missing segments can limit what is recoverable.
+Run `ai-history agents` to see the providers detected locally. Parsers include Claude Code, Codex, Gemini CLI, Cursor, GitHub Copilot CLI, Antigravity CLI, Grok CLI, OpenCode and OMP. Available metadata varies by provider. Codex Desktop histories may span several files. AI History reads plain and Zstandard-compressed rollouts (`.jsonl.zst`) together, including archived segments. Missing segments can limit what is recoverable. When a Codex session contains only metadata or host instructions, use `get SESSION_ID --raw` to inspect its source records.
 
-Search reads session files directly by default. The optional `search --index` mode stores conversation text in a local SQLite cache at `~/.ai-history/fts.db`. Treat that file as private. The installer leaves this cache untouched.
+Search reads session files directly by default. The optional `search --index` mode stores conversation text in a local SQLite cache at `~/.ai-history/fts.db`. Compressed and multi-file Codex sessions are scanned directly even with `--index`, keeping decoded text out of the cache. Treat that file as private. The installer leaves this cache untouched.
+
+Use `search -a` to find conversations across projects. The separate `memory` command reads up to 8 MiB per instruction or memory file. Project links can reach files outside the repository only when the agent's global sources already list them. Project OpenCode configurations can use relative globs within the project. Global OpenCode configurations can also specify external globs.
 
 Inspect a resume command with `ai-history resume SESSION_ID --print`. Running `resume` without that flag starts an agent. Remote sources require separate configuration. Review excerpts before sharing them. A local search does not make the returned content safe to publish.
 

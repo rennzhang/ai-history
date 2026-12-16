@@ -8,29 +8,33 @@ use rayon::prelude::*;
 use crate::agents;
 use crate::agents::common::{canonical_home, format_mtime};
 use crate::cli;
-use crate::cli::{
-    Field, FieldFilter, FilterArgs, ProjectsResolvedArgs, ProjectField, SortOrder,
-};
+use crate::cli::{Field, FieldFilter, FilterArgs, ProjectField, ProjectsResolvedArgs, SortOrder};
 use crate::collector;
 use crate::config;
 use crate::resolver;
+
+struct ProjectInfo {
+    agents: Vec<String>,
+    project_raws: Vec<String>,
+    cwds: Vec<String>,
+    sessions: Vec<serde_json::Map<String, serde_json::Value>>,
+    count: usize,
+    latest: SystemTime,
+    first_created: Option<String>,
+}
+
+struct ResolvedEntry {
+    agent_id: String,
+    project: String,
+    mtime: SystemTime,
+    fields: BTreeMap<Field, String>,
+}
 
 /// Build sorted project records, or an error message if nothing is collected.
 pub fn build_project_records(
     args: &ProjectsResolvedArgs,
     filter: &FilterArgs,
 ) -> Result<Vec<BTreeMap<ProjectField, String>>, String> {
-    let home = canonical_home();
-
-    let since = filter.since_time()?;
-    let until = filter.until_time()?;
-
-    let files = collector::collect_files(filter.scan);
-    if files.is_empty() {
-        return Err("No session files found.".to_string());
-    }
-    let field_filters = FieldFilter::from_options(&filter.agent, &None);
-
     let needs_cwd = args.fields.contains(&ProjectField::Cwd) || filter.dir.is_some();
     let needs_project_raw = args.fields.contains(&ProjectField::ProjectRaw);
     let needs_sessions = args.fields.contains(&ProjectField::Sessions);
@@ -57,9 +61,103 @@ pub fn build_project_records(
     } else {
         Vec::new()
     };
+    let resolved = resolve_entries(
+        filter,
+        &session_fields,
+        needs_cwd,
+        needs_project_raw,
+        needs_created_at,
+    )?;
+    let mut projects: HashMap<String, ProjectInfo> = HashMap::new();
 
+    for entry in &resolved {
+        let info = projects
+            .entry(entry.project.clone())
+            .or_insert(ProjectInfo {
+                agents: Vec::new(),
+                project_raws: Vec::new(),
+                cwds: Vec::new(),
+                sessions: Vec::new(),
+                count: 0,
+                latest: SystemTime::UNIX_EPOCH,
+                first_created: None,
+            });
+        info.agents.push(entry.agent_id.clone());
+        info.count += 1;
+        if entry.mtime > info.latest {
+            info.latest = entry.mtime;
+        }
+        if needs_created_at
+            && let Some(created) = entry.fields.get(&Field::CreatedAt)
+            && !created.is_empty()
+            && info
+                .first_created
+                .as_ref()
+                .is_none_or(|c| created.as_str() < c.as_str())
+        {
+            info.first_created = Some(created.clone());
+        }
+        if needs_project_raw
+            && let Some(raw) = entry.fields.get(&Field::ProjectRaw)
+            && !raw.is_empty()
+            && !info.project_raws.contains(raw)
+        {
+            info.project_raws.push(raw.clone());
+        }
+        if needs_cwd
+            && let Some(cwd) = entry.fields.get(&Field::Cwd)
+            && !cwd.is_empty()
+            && !info.cwds.contains(cwd)
+        {
+            info.cwds.push(cwd.clone());
+        }
+        if needs_sessions {
+            let mut obj = serde_json::Map::new();
+            for sf in &session_fields {
+                if let Some(val) = entry.fields.get(sf)
+                    && !val.is_empty()
+                {
+                    obj.insert(
+                        sf.name().to_string(),
+                        serde_json::Value::String(val.clone()),
+                    );
+                }
+            }
+            info.sessions.push(obj);
+        }
+    }
+
+    if let Some(ref proj) = filter.project {
+        projects.retain(|k, _| k == proj);
+    }
+
+    if projects.is_empty() {
+        return Err("No projects found.".to_string());
+    }
+
+    Ok(project_records(projects, args))
+}
+fn resolve_entries(
+    filter: &FilterArgs,
+    session_fields: &[Field],
+    needs_cwd: bool,
+    needs_project_raw: bool,
+    needs_created_at: bool,
+) -> Result<Vec<ResolvedEntry>, String> {
+    let home = canonical_home();
+
+    let since = filter.since_time()?;
+    let until = filter.until_time()?;
+
+    let files = collector::collect_files(filter.scan);
+    if files.is_empty() {
+        return Err("No session files found.".to_string());
+    }
+    let field_filters = FieldFilter::from_options(&filter.agent, &None);
+
+    let needs_sessions = !session_fields.is_empty();
     let resolve_fields = if needs_sessions {
-        session_fields.clone()
+        session_fields.to_vec()
     } else {
         let mut fields = vec![Field::Project, Field::Agent];
         if needs_cwd {
@@ -74,40 +172,23 @@ pub fn build_project_records(
         fields
     };
 
-    struct ProjectInfo {
-        agents: Vec<String>,
-        project_raws: Vec<String>,
-        cwds: Vec<String>,
-        sessions: Vec<serde_json::Map<String, serde_json::Value>>,
-        count: usize,
-        latest: SystemTime,
-        first_created: Option<String>,
-    }
-
     let cwd_filter = filter.dir.as_ref().map(|d| cli::FilterArgs::resolve_dir(d));
 
     let lp_opts =
         resolver::ResolveOpts::default_with_title_limit(if needs_sessions { 50 } else { 0 });
 
-    struct ResolvedEntry {
-        agent_id: String,
-        project: String,
-        mtime: SystemTime,
-        fields: BTreeMap<Field, String>,
-    }
-
     let resolved: Vec<ResolvedEntry> = files
         .par_iter()
         .filter_map(|(path, mtime)| {
-            if let Some(ref since) = since {
-                if mtime < since {
-                    return None;
-                }
+            if let Some(ref since) = since
+                && mtime < since
+            {
+                return None;
             }
-            if let Some(ref until) = until {
-                if mtime > until {
-                    return None;
-                }
+            if let Some(ref until) = until
+                && mtime > until
+            {
+                return None;
             }
 
             let agent = config::find_agent_for_path(path);
@@ -144,75 +225,12 @@ pub fn build_project_records(
         })
         .collect();
 
-    let mut projects: HashMap<String, ProjectInfo> = HashMap::new();
-
-    for entry in &resolved {
-        let info = projects
-            .entry(entry.project.clone())
-            .or_insert(ProjectInfo {
-                agents: Vec::new(),
-                project_raws: Vec::new(),
-                cwds: Vec::new(),
-                sessions: Vec::new(),
-                count: 0,
-                latest: SystemTime::UNIX_EPOCH,
-                first_created: None,
-            });
-        info.agents.push(entry.agent_id.clone());
-        info.count += 1;
-        if entry.mtime > info.latest {
-            info.latest = entry.mtime;
-        }
-        if needs_created_at {
-            if let Some(created) = entry.fields.get(&Field::CreatedAt) {
-                if !created.is_empty()
-                    && info
-                        .first_created
-                        .as_ref()
-                        .is_none_or(|c| created.as_str() < c.as_str())
-                {
-                    info.first_created = Some(created.clone());
-                }
-            }
-        }
-        if needs_project_raw {
-            if let Some(raw) = entry.fields.get(&Field::ProjectRaw) {
-                if !raw.is_empty() && !info.project_raws.contains(raw) {
-                    info.project_raws.push(raw.clone());
-                }
-            }
-        }
-        if needs_cwd {
-            if let Some(cwd) = entry.fields.get(&Field::Cwd) {
-                if !cwd.is_empty() && !info.cwds.contains(cwd) {
-                    info.cwds.push(cwd.clone());
-                }
-            }
-        }
-        if needs_sessions {
-            let mut obj = serde_json::Map::new();
-            for sf in &session_fields {
-                if let Some(val) = entry.fields.get(sf) {
-                    if !val.is_empty() {
-                        obj.insert(
-                            sf.name().to_string(),
-                            serde_json::Value::String(val.clone()),
-                        );
-                    }
-                }
-            }
-            info.sessions.push(obj);
-        }
-    }
-
-    if let Some(ref proj) = filter.project {
-        projects.retain(|k, _| k == proj);
-    }
-
-    if projects.is_empty() {
-        return Err("No projects found.".to_string());
-    }
-
+    Ok(resolved)
+}
+fn project_records(
+    projects: HashMap<String, ProjectInfo>,
+    args: &ProjectsResolvedArgs,
+) -> Vec<BTreeMap<ProjectField, String>> {
     let sorted: Vec<(String, ProjectInfo)> = projects.into_iter().collect();
 
     // Build fields set including sort_field for sorting even if not in output
@@ -264,5 +282,5 @@ pub fn build_project_records(
         }
     }
 
-    Ok(records)
+    records
 }

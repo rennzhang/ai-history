@@ -1,7 +1,7 @@
 use std::io::{Seek, SeekFrom};
 
 use crate::agents::common::canonical_home;
-use crate::agents::{self, MessageRole};
+use crate::agents::{self, MessageRole, compressed};
 use crate::cli::{FilterArgs, GetArgs, GetFormat};
 use crate::color::{self, BOLD, DIM, RESET};
 use crate::output::{strip_ansi, strip_quotes};
@@ -56,12 +56,12 @@ pub fn run(args: GetArgs, filter: &FilterArgs) -> Result<(), String> {
     // An inverted `--from-turn`/`--to-turn` pair is a parameter error before
     // any I/O; whether the range exists in the session is checked while
     // rendering (that needs a scan).
-    if let (Some(from), Some(to)) = (args.from_turn, args.to_turn) {
-        if from > to {
-            return Err(format!(
-                "Invalid turn range: --from-turn {from} is after --to-turn {to}"
-            ));
-        }
+    if let (Some(from), Some(to)) = (args.from_turn, args.to_turn)
+        && from > to
+    {
+        return Err(format!(
+            "Invalid turn range: --from-turn {from} is after --to-turn {to}"
+        ));
     }
 
     // A `get` with no window flag would pour a whole transcript (easily
@@ -84,11 +84,12 @@ pub fn run(args: GetArgs, filter: &FilterArgs) -> Result<(), String> {
         || args.full
         || args.outline
         || args.at.is_some();
-    let implicit_window = !window_flag
-        && !follow
-        && meta_fields.is_none()
-        && !matches!(format, GetFormat::Raw)
-        && !(std::io::IsTerminal::is_terminal(&std::io::stdout()) || crate::pager::is_active());
+    let implicit_window = !(window_flag
+        || follow
+        || meta_fields.is_some()
+        || matches!(format, GetFormat::Raw)
+        || std::io::IsTerminal::is_terminal(&std::io::stdout())
+        || crate::pager::is_active());
     if implicit_window {
         eprintln!(
             "implicit window: stdout is not a terminal, so only the last {} turns are printed; \
@@ -109,7 +110,7 @@ pub fn run(args: GetArgs, filter: &FilterArgs) -> Result<(), String> {
 
     let filters = filter.to_filters();
     let path = if let Some(session) = explicit_session.as_deref() {
-        subcmd::resolve_session_ref(session, &home)?
+        subcmd::resolve_session_ref(session, &home, filter.agent.as_deref())?
     } else {
         subcmd::resolve_session(
             None,
@@ -121,6 +122,23 @@ pub fn run(args: GetArgs, filter: &FilterArgs) -> Result<(), String> {
             filter.until_time()?,
         )?
     };
+
+    render_session(&path, &home, &args, filter, window, format, meta_fields)
+}
+
+fn render_session(
+    path: &std::path::Path,
+    home: &std::path::Path,
+    args: &GetArgs,
+    filter: &FilterArgs,
+    window: Window,
+    format: GetFormat,
+    meta_fields: Option<Vec<crate::cli::Field>>,
+) -> Result<(), String> {
+    let plugin = agents::find_plugin_for_path(path);
+    if plugin.is_compressed(path) && plugin.session_mtime(path).is_none() {
+        return Err("Unreadable compressed Codex session header".into());
+    }
 
     if let Some(fields) = meta_fields {
         let query = filter.query.clone().unwrap_or_default();
@@ -142,7 +160,7 @@ pub fn run(args: GetArgs, filter: &FilterArgs) -> Result<(), String> {
                 }
             }
         }
-        return run_meta(&path, &home, &fields, &query, filter.search_mode());
+        return run_meta(path, home, &fields, &query, filter.search_mode());
     }
 
     let mut opts = view::Options::new(
@@ -174,7 +192,7 @@ pub fn run(args: GetArgs, filter: &FilterArgs) -> Result<(), String> {
     // `--full` cap their bodies like every other output (`--budget` is a turn
     // window and is rejected with `--at`).
     if let Some(at) = &args.at {
-        return run_at(&path, at, args.context.unwrap_or(2) as usize, format, &opts);
+        return run_at(path, at, args.context.unwrap_or(2) as usize, format, &opts);
     }
 
     // `--outline` prints one line per turn instead of a transcript.
@@ -184,19 +202,17 @@ pub fn run(args: GetArgs, filter: &FilterArgs) -> Result<(), String> {
         } else {
             view::Fmt::Pretty
         };
-        view::render_outline(
-            &path,
+        return view::render_outline(
+            path,
             args.turns,
             fmt,
             matches!(format, GetFormat::Json),
             opts.roles,
         );
-        return Ok(());
     }
 
     // Validate --follow against plugin capability before displaying anything
-    let plugin = agents::find_plugin_for_path(&path);
-    if follow && !plugin.can_follow() {
+    if args.follow && !plugin.can_follow() {
         return Err(format!(
             "--follow is not supported for {} sessions",
             plugin.id()
@@ -205,27 +221,21 @@ pub fn run(args: GetArgs, filter: &FilterArgs) -> Result<(), String> {
 
     match format {
         GetFormat::Raw => {
-            if let Some(content) = plugin.raw_content(&path) {
-                print!("{}", content);
-            } else {
-                return Err(format!("Failed to read: {}", path.display()));
-            }
+            plugin
+                .write_raw_content(path, &mut std::io::stdout().lock())
+                .map_err(|e| format!("Failed to read session: {e}"))?;
         }
-        GetFormat::Pretty | GetFormat::Md => view::render_transcript(&path, window, &opts)?,
-        GetFormat::Json => view::render_json(&path, window, &opts)?,
+        GetFormat::Pretty | GetFormat::Md => view::render_transcript(path, window, &opts)?,
+        GetFormat::Json => view::render_json(path, window, &opts)?,
         GetFormat::Tsv => unreachable!("handled by meta_fields above"),
     }
 
-    if follow {
-        run_follow(&path, plugin, opts.highlight.as_ref())?;
+    if args.follow {
+        run_follow(path, plugin, opts.highlight.as_ref())?;
     }
 
     Ok(())
 }
-
-/// The window a bare `get` (no window flag, stdout not a terminal) shows: a
-/// whole transcript poured into a pipe is rarely what the caller wants, so
-/// the newest turns are printed and stderr says how to get the rest.
 
 /// Output session metadata fields as TSV.
 fn run_meta(
@@ -269,10 +279,12 @@ pub(crate) fn emit_session_meta_tsv(
     if needs_id {
         resolve_set.push(crate::cli::Field::Id);
     }
-    let mut resolved = resolver::resolve_fields(path, plugin, mtime, home, &resolve_set, &opts);
+    let mut resolved = compressed::checked_read(|| {
+        resolver::resolve_fields(path, plugin, mtime, home, &resolve_set, &opts)
+    })?;
     // The pipeline path enriches `running`/`pid` from the live pid map; do
     // the same here so `ai-history get -o running,pid` returns truthful values.
-    enrich_running_pid(&mut resolved, fields);
+    enrich_running_pid(&mut resolved, fields, path);
     // Escape `\t` / `\n` / `\r` in every field value (including
     // `Field::Path`) so multiline fields like `transcript`/`first_prompt`/
     // `matched` don't break TSV row/column boundaries. Backslashes pass
@@ -294,6 +306,7 @@ pub(crate) fn emit_session_meta_tsv(
 pub(crate) fn enrich_running_pid(
     resolved: &mut std::collections::BTreeMap<crate::cli::Field, String>,
     requested: &[crate::cli::Field],
+    path: &std::path::Path,
 ) {
     use crate::cli::Field;
     if !requested.contains(&Field::Running) && !requested.contains(&Field::Pid) {
@@ -307,7 +320,12 @@ pub(crate) fn enrich_running_pid(
     let entry = if id.is_empty() {
         None
     } else {
-        crate::agents::running_session_map().get(&id).copied()
+        crate::config::find_agent_for_path(path).and_then(|owner| {
+            crate::agents::running_session_map()
+                .get(owner.id.as_str())?
+                .get(&id)
+                .copied()
+        })
     };
     if requested.contains(&Field::Running) {
         let v = if entry.is_some() { "true" } else { "false" };
@@ -458,25 +476,35 @@ fn run_at(
     let mut texts: Vec<(usize, usize, SearchKind, String)> = Vec::new();
     let mut found = false;
     let mut valid = false;
-    plugin.iter_search_records(
-        path,
-        &mut RecordVisitor::new(&mut |record, fragment, kind, text, fingerprint| {
-            if record > upper {
-                return false;
-            }
-            if record == loc.record && fragment == loc.fragment {
-                found = true;
-                valid = loc.matches(text, fingerprint);
-                if !valid {
+    let bounded = plugin.has_compressed_segment(path);
+    let mut retained = 0;
+    compressed::checked_read(|| {
+        plugin.iter_search_records(
+            path,
+            &mut RecordVisitor::new(&mut |record, fragment, kind, text, fingerprint| {
+                if record > upper {
                     return false;
                 }
-            }
-            if record >= lower {
-                texts.push((record, fragment, kind, text.to_string()));
-            }
-            true
-        }),
-    );
+                if record == loc.record && fragment == loc.fragment {
+                    found = true;
+                    valid = loc.matches(text, fingerprint);
+                    if !valid {
+                        return false;
+                    }
+                }
+                if record >= lower {
+                    if bounded {
+                        retained += text.len() + size_of::<(usize, usize, SearchKind, String)>();
+                        if !compressed::within_budget(retained) {
+                            return false;
+                        }
+                    }
+                    texts.push((record, fragment, kind, text.to_string()));
+                }
+                true
+            }),
+        );
+    })?;
     if !found || !valid {
         return Err(
             "Search position is stale or does not belong to this session; run search again".into(),
@@ -536,7 +564,10 @@ fn run_at(
                         format!(
                             "{}{}{}",
                             safe(&window.text[..start]),
-                            color::colorize(crate::color::BOLD_YELLOW, &safe(&window.text[start..end])),
+                            color::colorize(
+                                crate::color::BOLD_YELLOW,
+                                &safe(&window.text[start..end])
+                            ),
                             safe(&window.text[end..])
                         )
                     }

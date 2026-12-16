@@ -4,18 +4,21 @@
 //! Everything a caller sees is built here; `get.rs` only wires arguments to
 //! these functions.
 
+mod structured;
+pub(crate) use structured::{render_json, render_outline};
+
 use std::path::Path;
 use std::time::SystemTime;
 
+use super::RoleFilter;
 use crate::agents::common::canonical_home;
-use crate::agents::{self, Message, MessageRole};
+use crate::agents::{self, Message, MessageRole, compressed};
 use crate::cli::Field;
 use crate::color::{self, BOLD, DIM, RESET};
-use crate::output::strip_ansi;
+use crate::output::{sanitize_for_display, strip_ansi};
 use crate::resolver;
 use crate::view::marks;
 use crate::view::turn::{self, Numbered, Turn, Window};
-use super::RoleFilter;
 
 /// Human-readable output flavour. Both share the marks; only the structure
 /// differs (`###` headings and quoted bodies vs. `>>>` titles and raw text).
@@ -55,12 +58,11 @@ impl Options {
     }
 }
 
-/// Session identification shown in the meta header, plus the full id the
-/// budget placeholder's retrieval command needs.
+/// Session header and the target of retrieval commands in budget placeholders.
 struct Meta {
     short_id: String,
-    /// The complete session id (empty when the agent exposes none).
-    id: String,
+    /// Shell arguments that reopen this exact session.
+    target: String,
     agent: String,
     modified_at: String,
 }
@@ -85,13 +87,27 @@ fn resolve_meta(path: &Path) -> Meta {
     let get = |field: Field| resolved.get(&field).cloned().unwrap_or_default();
     let modified_at = get(Field::ModifiedAt);
     let id = get(Field::Id);
+    let agent = get(Field::Agent);
+    let target = if !agents::common::is_safe_cli_id(&id)
+        || id.chars().any(char::is_control)
+        || plugin.is_subagent(path)
+        || agent.is_empty()
+    {
+        resolver::shell_quote(&path.to_string_lossy())
+    } else {
+        format!(
+            "{} --agent {}",
+            resolver::shell_quote(&id),
+            resolver::shell_quote(&agent)
+        )
+    };
     Meta {
         short_id: short_id(&id),
-        id,
-        agent: if get(Field::Agent).is_empty() {
+        target,
+        agent: if agent.is_empty() {
             plugin.id().to_string()
         } else {
-            get(Field::Agent)
+            agent
         },
         modified_at,
     }
@@ -258,12 +274,8 @@ fn render_turns(turns: Vec<Turn>, opts: &Options, strip: bool) -> Vec<RenderedTu
 /// share one global 1-based turn numbering, so the range a `--budget`
 /// placeholder names is exactly what `--from-turn`/`--to-turn` print again —
 /// never a `--turns N`, which always counts from the end.
-fn retrieve_command(meta: &Meta, path: &Path, from: usize, to: usize) -> String {
-    let target = if meta.id.is_empty() {
-        resolver::shell_quote(&path.to_string_lossy())
-    } else {
-        resolver::shell_quote(&meta.id)
-    };
+fn retrieve_command(meta: &Meta, from: usize, to: usize) -> String {
+    let target = &meta.target;
     format!("ai-history get {target} --from-turn {from} --to-turn {to}")
 }
 
@@ -371,219 +383,43 @@ pub(crate) fn cap_record(
     }
 }
 
-/// One candidate rendering of a `--budget` transcript: the pieces to print
-/// and how big the whole stdout is — every line's newline counted, and the
-/// diagnostic line included in the totals it reports.
-struct Layout {
-    head: String,
-    note: String,
-    placeholder: String,
-    blocks: String,
-    chars: usize,
-}
-
+mod budget;
 /// Render the transcript of a session window as pretty text or Markdown.
 /// Fails only for a turn window outside the session (`--turn`,
 /// `--from-turn`/`--to-turn`), which is a parameter error rather than an
 /// empty transcript.
 pub(crate) fn render_transcript(path: &Path, window: Window, opts: &Options) -> Result<(), String> {
-    let transcript = turn::collect(path, window);
-    if let Window::Turn(target) = window {
-        if transcript.lines.is_empty() {
-            return Err(turn::invalid_turn(target, transcript.total_turns));
-        }
+    let transcript = compressed::checked_read(|| turn::collect(path, window))?;
+    if let Window::Turn(target) = window
+        && transcript.lines.is_empty()
+    {
+        return Err(turn::invalid_turn(target, transcript.total_turns));
     }
     if let Window::TurnsRange(from, to) = window {
         turn::validate_range(from, to, transcript.total_turns)?;
     }
     if transcript.lines.is_empty() {
-        // A session whose records hold no conversation: keep the notice and
-        // the raw content, as before, instead of a header over nothing.
         if opts.fmt == Fmt::Pretty {
+            let plugin = agents::find_plugin_for_path(path);
+            // An empty Codex transcript can still contain host instructions
+            // and tool data. Keep those behind the explicit raw view.
+            if plugin.id() == "codex" {
+                eprintln!("No conversation messages. Use --raw to inspect the source records.");
+                return Ok(());
+            }
             eprintln!("(only metadata — no conversation messages)");
             eprintln!();
-            if let Some(content) = agents::find_plugin_for_path(path).raw_content(path) {
-                print!("{}", content);
-            }
+            plugin
+                .write_raw_content(path, &mut std::io::stdout().lock())
+                .map_err(|e| format!("Failed to read session: {e}"))?;
         }
         return Ok(());
     }
     let total_turns = transcript.total_turns;
     let turns = render_turns(turn::group(transcript.lines), opts, true);
-    let content_chars: Vec<usize> = turns.iter().map(RenderedTurn::chars).collect();
-    let total_chars: usize = content_chars.iter().sum();
-    let meta = resolve_meta(path);
-    let last_index = turns.len() - 1;
-    let last_number = turns[last_index].number;
-
-    let blocks: Vec<String> = turns
-        .iter()
-        .map(|turn| {
-            let mut block = String::new();
-            emit_turn(&mut block, turn, opts);
-            block
-        })
-        .collect();
-
-    // The fallback a newest turn that alone exceeds the budget forces: print
-    // only its last message (already capped by `--max-chars`).
-    let trimmed_last = turns[last_index]
-        .assistants
-        .last()
-        .map(|last| {
-            let kept = RenderedTurn {
-                number: turns[last_index].number,
-                ts: turns[last_index].ts.clone(),
-                user: None,
-                assistants: vec![last.clone()],
-            };
-            let mut block = String::new();
-            emit_turn(&mut block, &kept, opts);
-            (block, turns[last_index].chars() - last.chars)
-        })
-        .filter(|(_, omitted)| *omitted > 0);
-
-    let header_text = |first_turn: usize, shown: usize| -> String {
-        let header = marks::meta_header(
-            &meta.short_id,
-            &meta.agent,
-            &meta.modified_at,
-            first_turn,
-            last_number,
-            total_turns,
-            shown,
-            total_chars,
-        );
-        match opts.fmt {
-            Fmt::Pretty => style(BOLD, &header, opts.color),
-            Fmt::Md => header,
-        }
-    };
-    let retrieve_range = |from: usize, to: usize| -> String {
-        retrieve_command(&meta, path, from, to)
-    };
-    let retrieve_turn = |turn: usize| -> String {
-        let target = if meta.id.is_empty() {
-            resolver::shell_quote(&path.to_string_lossy())
-        } else {
-            resolver::shell_quote(&meta.id)
-        };
-        format!("ai-history get {target} --turn {turn} --full")
-    };
-
-    // Everything one drop state prints, plus its real stdout size.
-    let layout = |start: usize, trim: bool| -> Layout {
-        let dropped_content: usize = content_chars[..start].iter().sum();
-        let trim_omitted = if trim {
-            trimmed_last.as_ref().map_or(0, |(_, omitted)| *omitted)
-        } else {
-            0
-        };
-        let mut head = header_text(
-            turns[start].number,
-            total_chars - dropped_content - trim_omitted,
-        );
-        head.push_str("\n\n");
-        let mut placeholder = String::new();
-        if start > 0 {
-            let from = turns[0].number.max(1);
-            let to = turns[start - 1].number.max(1);
-            placeholder.push_str(&marks::budget_placeholder(
-                from,
-                to,
-                dropped_content,
-                &retrieve_range(from, to),
-            ));
-            placeholder.push_str("\n\n");
-        }
-        let mut blocks_text = String::new();
-        match (trim, trimmed_last.as_ref()) {
-            (true, Some((block, _))) => blocks_text.push_str(block),
-            _ => {
-                for block in &blocks[start..] {
-                    blocks_text.push_str(block);
-                }
-            }
-        }
-        let base_chars =
-            head.chars().count() + placeholder.chars().count() + blocks_text.chars().count();
-        let base_bytes = head.len() + placeholder.len() + blocks_text.len();
-        // Both omissions are named when both happened: the dropped turns (the
-        // placeholder) and the newest turn cut down to its last message.
-        let note_text = |trim: bool, exceeded: bool, chars: usize, bytes: usize| -> String {
-            let mut lines: Vec<String> = Vec::new();
-            if trim {
-                lines.push(marks::budget_trim_line(
-                    last_number,
-                    trim_omitted,
-                    &retrieve_turn(last_number),
-                ));
-            }
-            if exceeded {
-                if let Some(budget) = opts.budget {
-                    lines.push(marks::budget_exceeded_line(
-                        chars,
-                        budget,
-                        bytes,
-                        "single_message_exceeds_budget",
-                        chars.saturating_sub(budget),
-                    ));
-                }
-            }
-            if lines.is_empty() {
-                String::new()
-            } else {
-                format!("{}\n\n", lines.join("\n"))
-            }
-        };
-        let mut chars = base_chars;
-        let mut bytes = base_bytes;
-        let mut exceeded = opts.budget.is_some_and(|budget| chars > budget);
-        for _ in 0..6 {
-            let note = note_text(trim, exceeded, chars, bytes);
-            let next_chars = base_chars + note.chars().count();
-            let next_bytes = base_bytes + note.len();
-            let next_exceeded = opts.budget.is_some_and(|budget| next_chars > budget);
-            if next_chars == chars && next_bytes == bytes && next_exceeded == exceeded {
-                break;
-            }
-            chars = next_chars;
-            bytes = next_bytes;
-            exceeded = next_exceeded;
-        }
-        let note = note_text(trim, exceeded, chars, bytes);
-        Layout {
-            head,
-            note,
-            placeholder,
-            blocks: blocks_text,
-            chars,
-        }
-    };
-
-    // Drop whole turns from the old end until the output fits; the newest turn
-    // is never dropped whole — it falls back to its last message — and the
-    // records that precede the first user message are the session's preamble.
-    let mut start = 0usize;
-    let mut trim = false;
-    let final_layout = loop {
-        let candidate = layout(start, trim);
-        let Some(budget) = opts.budget else {
-            break candidate;
-        };
-        if candidate.chars <= budget {
-            break candidate;
-        }
-        if start + 1 < turns.len() && turns[start].number != 0 {
-            start += 1;
-            continue;
-        }
-        if !trim && trimmed_last.is_some() {
-            trim = true;
-            continue;
-        }
-        break candidate;
-    };
+    let mut meta = resolve_meta(path);
+    meta.target = crate::search_hits::display_text(&meta.target);
+    let final_layout = budget::transcript_layout(&meta, &turns, total_turns, opts);
     print!(
         "{}{}{}{}",
         final_layout.head, final_layout.note, final_layout.placeholder, final_layout.blocks
@@ -592,7 +428,7 @@ pub(crate) fn render_transcript(path: &Path, window: Window, opts: &Options) -> 
 }
 
 fn emit_turn(out: &mut String, turn: &RenderedTurn, opts: &Options) {
-    let title = marks::turn_title(turn.number, turn.ts.as_deref());
+    let title = sanitize_for_display(&marks::turn_title(turn.number, turn.ts.as_deref()));
     match opts.fmt {
         Fmt::Pretty => {
             out.push_str(&style(BOLD, &format!(">>> {title}"), opts.color));
@@ -669,426 +505,5 @@ fn style(code: &str, text: &str, colored: bool) -> String {
         format!("{code}{text}{RESET}")
     } else {
         text.to_string()
-    }
-}
-
-/// One JSON Lines message object: the (capped) body, the role, the record
-/// timestamp when the log carries one, and the omission the body reports.
-/// Returns the line plus the body's own character count, which is the size
-/// the dropped-turn diagnostic reports.
-fn json_message(line: &Numbered, opts: &Options) -> (String, usize) {
-    let body = body(&line.message.text, opts.max_chars, opts.full, line.turn);
-    let role = match line.message.role {
-        MessageRole::User => "user",
-        MessageRole::Assistant => "assistant",
-    };
-    let mut object = serde_json::Map::new();
-    object.insert("role".into(), role.into());
-    object.insert("text".into(), body.text.into());
-    if let Some(ts) = line.message.ts.as_deref().filter(|ts| !ts.is_empty()) {
-        object.insert("ts".into(), ts.into());
-    }
-    object.insert("truncated".into(), body.truncated.into());
-    object.insert("omitted_chars".into(), body.omitted.into());
-    (serde_json::Value::Object(object).to_string(), body.chars)
-}
-
-/// The one diagnostic object a transcript stream leads with when `--budget`
-/// had to drop turns (or could not honour the cap). It carries
-/// `"type":"diagnostic"` so a consumer recognises it without relying on the
-/// missing `role` key, and reports the totals of the stream it is part of —
-/// every newline included.
-#[allow(clippy::too_many_arguments)]
-fn json_diagnostic(
-    target: &str,
-    budget: Option<usize>,
-    chars: usize,
-    bytes: usize,
-    exceeded: bool,
-    over_by: usize,
-    reason: Option<&str>,
-    dropped: Option<(usize, usize, usize)>,
-    trimmed: Option<(usize, usize)>,
-    retrieve: Option<String>,
-    window: &str,
-) -> String {
-    let mut object = serde_json::Map::new();
-    object.insert("type".into(), "diagnostic".into());
-    object.insert(
-        "budget".into(),
-        budget.map_or(serde_json::Value::Null, |budget| budget.into()),
-    );
-    object.insert("chars".into(), chars.into());
-    object.insert("bytes".into(), bytes.into());
-    object.insert("budget_exceeded".into(), exceeded.into());
-    object.insert("over_by".into(), over_by.into());
-    object.insert(
-        "reason".into(),
-        reason.map_or(serde_json::Value::Null, |reason| reason.into()),
-    );
-    // Whole turns dropped from the old end…
-    match dropped {
-        Some((from, to, omitted)) => {
-            object.insert("omitted_turns".into(), serde_json::json!([from, to]));
-            object.insert("omitted_chars".into(), omitted.into());
-        }
-        None => {
-            object.insert("omitted_turns".into(), serde_json::Value::Null);
-            object.insert("omitted_chars".into(), 0.into());
-        }
-    }
-    // …and the newest turn cut down to its last message: one object covers
-    // both, so following the two commands recovers the whole window.
-    match trimmed {
-        Some((turn, omitted)) => {
-            object.insert(
-                "trimmed".into(),
-                serde_json::json!({
-                    "turn": turn,
-                    "chars": omitted,
-                    "retrieve": format!("ai-history get {target} --turn {turn} --full"),
-                }),
-            );
-        }
-        None => {
-            object.insert("trimmed".into(), serde_json::Value::Null);
-        }
-    }
-    object.insert(
-        "retrieve".into(),
-        retrieve.map_or(serde_json::Value::Null, |command| command.into()),
-    );
-    object.insert("window".into(), window.into());
-    serde_json::Value::Object(object).to_string()
-}
-
-/// Render the transcript as JSON Lines: one message object per line, with the
-/// body capped and the omission reported structurally. `--budget` drops whole
-/// turns from the old end here too, exactly like the human-readable formats;
-/// when it had to (or could not honour the cap) one diagnostic object with
-/// `"type":"diagnostic"` leads the stream. Fails only for a turn window
-/// outside the session.
-pub(crate) fn render_json(path: &Path, window: Window, opts: &Options) -> Result<(), String> {
-    let messages = turn::collect_window(path, window);
-    let target_turn = match window {
-        Window::Turn(target) => Some(target),
-        _ => None,
-    };
-    let range = match window {
-        Window::TurnsRange(from, to) => Some((from, to)),
-        _ => None,
-    };
-    // Turn numbers are needed for the omit marker, for the `--turn`/range
-    // bounds and for the `--budget` turn grouping, so the (expensive) numbered
-    // pass runs only when one of those applies.
-    let needs_turns = opts.budget.is_some()
-        || range.is_some()
-        || (!opts.full
-            && messages
-                .iter()
-                .any(|m| turn::char_count(&m.text) > opts.max_chars));
-    let total_turns;
-    let lines: Vec<Numbered> = if needs_turns || target_turn.is_some() {
-        let transcript = turn::collect(path, window);
-        if let Some(target) = target_turn {
-            if transcript.lines.is_empty() {
-                return Err(turn::invalid_turn(target, transcript.total_turns));
-            }
-        }
-        if let Some((from, to)) = range {
-            turn::validate_range(from, to, transcript.total_turns)?;
-        }
-        total_turns = Some(transcript.total_turns);
-        transcript.lines
-    } else {
-        total_turns = None;
-        messages
-            .into_iter()
-            .map(|message| Numbered { turn: 0, message })
-            .collect()
-    };
-
-    // Group the window into whole turns (consecutive messages sharing a turn
-    // number); records before the first user message form the leading group.
-    // Each printed line's newline counts toward the size, because it is part
-    // of the stdout the caller receives.
-    let mut groups: Vec<(usize, Vec<(String, usize)>)> = Vec::new();
-    for line in lines {
-        if !opts.roles.allows(line.message.role) {
-            continue;
-        }
-        let (text, body_chars) = json_message(&line, opts);
-        match groups.last_mut() {
-            Some((number, members)) if *number == line.turn && *number != 0 => {
-                members.push((text, body_chars))
-            }
-            _ => groups.push((line.turn, vec![(text, body_chars)])),
-        }
-    }
-    if groups.is_empty() {
-        return Ok(());
-    }
-    let rendered: Vec<(usize, usize, usize)> = groups
-        .iter()
-        .map(|(_, members)| {
-            let chars: usize = members.iter().map(|(line, _)| line.chars().count() + 1).sum();
-            let bytes: usize = members.iter().map(|(line, _)| line.len() + 1).sum();
-            (chars, bytes, members.iter().map(|(_, body)| *body).sum())
-        })
-        .collect();
-    let Some(budget) = opts.budget else {
-        for (_, members) in &groups {
-            for (line, _) in members {
-                println!("{line}");
-            }
-        }
-        return Ok(());
-    };
-
-    let meta = resolve_meta(path);
-    let last_index = groups.len() - 1;
-
-    // The fallback a newest turn that alone exceeds the budget forces: only
-    // its last message is printed.
-    let trimmed_last = groups[last_index]
-        .1
-        .last()
-        .map(|_| {
-            let members = &groups[last_index].1;
-            let kept = members.last().expect("checked").clone();
-            let omitted = rendered[last_index].2
-                - members.last().map_or(0, |(_, body)| *body);
-            (kept, omitted)
-        })
-        .filter(|(_, omitted)| *omitted > 0);
-
-    // A candidate drop state: the stream it prints and its real size, with the
-    // diagnostic line counted in the totals it reports.
-    let layout = |start: usize, trim: bool| -> (usize, usize, bool, String) {
-        let dropped = (start > 0).then(|| {
-            (
-                groups[0].0.max(1),
-                groups[start - 1].0.max(1),
-                rendered[..start].iter().map(|(_, _, body)| *body).sum::<usize>(),
-            )
-        });
-        let trimmed = trim.then(|| {
-            (
-                groups[last_index].0.max(1),
-                trimmed_last.as_ref().map_or(0, |(_, omitted)| *omitted),
-            )
-        });
-        let (base_chars, base_bytes) = if trim {
-            let (line, _) = trimmed_last.as_ref().expect("trim implies a variant");
-            (line.0.chars().count() + 1, line.0.len() + 1)
-        } else {
-            (
-                rendered[start..].iter().map(|(chars, _, _)| chars).sum(),
-                rendered[start..].iter().map(|(_, bytes, _)| bytes).sum(),
-            )
-        };
-        let window = {
-            let first = groups[start].0;
-            let last = groups[last_index].0;
-            if start == 0 && first <= 1 && total_turns.is_some_and(|total| last >= total) {
-                "all".to_string()
-            } else {
-                format!("{first}-{last}")
-            }
-        };
-        let target = if meta.id.is_empty() {
-            resolver::shell_quote(&path.to_string_lossy())
-        } else {
-            resolver::shell_quote(&meta.id)
-        };
-        let retrieve = dropped.map(|(from, to, _)| retrieve_command(&meta, path, from, to));
-        // The diagnostic reports the totals it is part of, so its own width is
-        // resolved together with them.
-        let mut chars = base_chars;
-        let mut bytes = base_bytes;
-        let mut exceeded = chars > budget;
-        for _ in 0..6 {
-            let note = json_diagnostic(
-                &target,
-                Some(budget),
-                chars,
-                bytes,
-                exceeded,
-                chars.saturating_sub(budget),
-                if exceeded {
-                    Some("single_message_exceeds_budget")
-                } else if trim {
-                    Some("turn_trimmed_to_last_message")
-                } else {
-                    None
-                },
-                dropped,
-                trimmed,
-                retrieve.clone(),
-                &window,
-            );
-            let next_chars = base_chars + note.chars().count() + 1;
-            let next_bytes = base_bytes + note.len() + 1;
-            let next_exceeded = next_chars > budget;
-            if next_chars == chars && next_bytes == bytes && next_exceeded == exceeded {
-                break;
-            }
-            chars = next_chars;
-            bytes = next_bytes;
-            exceeded = next_exceeded;
-        }
-        let diagnostic = if dropped.is_some() || trim || exceeded {
-            json_diagnostic(
-                &target,
-                Some(budget),
-                chars,
-                bytes,
-                exceeded,
-                chars.saturating_sub(budget),
-                if exceeded {
-                    Some("single_message_exceeds_budget")
-                } else if trim {
-                    Some("turn_trimmed_to_last_message")
-                } else {
-                    None
-                },
-                dropped,
-                trimmed,
-                retrieve,
-                &window,
-            )
-        } else {
-            String::new()
-        };
-        (chars, bytes, exceeded, diagnostic)
-    };
-
-    let mut start = 0usize;
-    let mut trim = false;
-    let diagnostic = loop {
-        let (chars, _, _, diagnostic) = layout(start, trim);
-        if chars <= budget {
-            break diagnostic;
-        }
-        if start + 1 < groups.len() && groups[start].0 != 0 {
-            start += 1;
-            continue;
-        }
-        if !trim && trimmed_last.is_some() {
-            trim = true;
-            continue;
-        }
-        break diagnostic;
-    };
-
-    if !diagnostic.is_empty() {
-        println!("{diagnostic}");
-    }
-    if trim {
-        if let Some((line, _)) = &trimmed_last {
-            println!("{}", line.0);
-        }
-    } else {
-        for (_, members) in &groups[start..] {
-            for (line, _) in members {
-                println!("{line}");
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Render `--outline`: one row per turn, whole-session numbering. Like the
-/// transcript windows, the newest turns are the ones shown: `--turns N` (or
-/// the default) takes the last N, `--turns 0` every turn. The first line
-/// names the printed range and the session's turn total.
-pub(crate) fn render_outline(
-    path: &Path,
-    turns: Option<usize>,
-    fmt: Fmt,
-    json: bool,
-    roles: RoleFilter,
-) {
-    let rows = turn::outline(path);
-    let total = rows.len();
-    let limit = match turns {
-        // No `--turns`: the default page.
-        None => marks::DEFAULT_OUTLINE_TURNS,
-        Some(0) => usize::MAX,
-        Some(limit) => limit,
-    };
-    let shown = &rows[total.saturating_sub(limit)..];
-    if json {
-        for row in shown {
-            let mut object = serde_json::Map::new();
-            object.insert("turn".into(), row.number.into());
-            object.insert("total_turns".into(), total.into());
-            if let Some(ts) = row.ts.as_deref().filter(|ts| !ts.is_empty()) {
-                object.insert("ts".into(), ts.into());
-            }
-            if roles.user {
-                object.insert(
-                    "user".into(),
-                    serde_json::json!({"chars": row.user_chars, "text": row.user_preview}),
-                );
-            }
-            if roles.assistant {
-                object.insert(
-                    "assistant".into(),
-                    serde_json::json!({
-                        "messages": row.assistant_messages,
-                        "process": row.assistant_messages.saturating_sub(1),
-                        "chars": row.assistant_chars,
-                        "text": row.assistant_preview,
-                    }),
-                );
-            }
-            object.insert(
-                "tools".into(),
-                serde_json::Value::Array(
-                    row.tools
-                        .iter()
-                        .map(|(name, count)| serde_json::json!({"name": name, "count": count}))
-                        .collect(),
-                ),
-            );
-            println!("{}", serde_json::Value::Object(object));
-        }
-        return;
-    }
-    if shown.is_empty() {
-        return;
-    }
-    // The first line names the printed range and the session's turn total, so
-    // a page of the newest turns is never mistaken for the whole session.
-    let meta = resolve_meta(path);
-    let header = marks::outline_header(
-        &meta.short_id,
-        &meta.agent,
-        &meta.modified_at,
-        shown[0].number,
-        shown[shown.len() - 1].number,
-        total,
-    );
-    match fmt {
-        Fmt::Md => println!("{header}"),
-        Fmt::Pretty => println!("{}", style(BOLD, &header, color::use_color())),
-    }
-    println!();
-    for row in shown {
-        let line = marks::outline_line(
-            row.number,
-            row.ts.as_deref(),
-            row.user_chars,
-            row.assistant_messages,
-            row.assistant_chars,
-            &row.tools,
-            roles.user.then_some(row.user_preview.as_str()),
-            roles.assistant.then_some(row.assistant_preview.as_str()),
-        );
-        match fmt {
-            Fmt::Md => println!("- {line}"),
-            Fmt::Pretty => println!("{line}"),
-        }
     }
 }

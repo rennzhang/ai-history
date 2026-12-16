@@ -25,17 +25,16 @@ pub const SEARCH_CONTEXT_RECORDS: usize = 3;
 pub const SEP: &str = " · ";
 
 /// `[ai-history] <short-id> · <agent> · <modified_at> · 轮 a–b/total · 显示 s/t 字符`
-#[allow(clippy::too_many_arguments)]
 pub fn meta_header(
     short_id: &str,
     agent: &str,
     modified_at: &str,
-    first_turn: usize,
-    last_turn: usize,
+    turns: std::ops::RangeInclusive<usize>,
     total_turns: usize,
     shown_chars: usize,
     total_chars: usize,
 ) -> String {
+    let (first_turn, last_turn) = turns.into_inner();
     format!(
         "[ai-history] {short_id}{SEP}{agent}{SEP}{modified_at}{SEP}轮 {first_turn}–{last_turn}/{total_turns}{SEP}显示 {shown_chars}/{total_chars} 字符"
     )
@@ -53,9 +52,7 @@ pub fn turn_title(number: usize, ts: Option<&str>) -> String {
 /// The one-line fold for an assistant message that is not its turn's
 /// conclusion: `**Assistant** i/n · c 字符 · 过程 — <preview>…`
 pub fn process_line(index: usize, count: usize, chars: usize, preview: &str) -> String {
-    format!(
-        "**Assistant** {index}/{count}{SEP}{chars} 字符{SEP}过程 — {preview}…"
-    )
+    format!("**Assistant** {index}/{count}{SEP}{chars} 字符{SEP}过程 — {preview}…")
 }
 
 /// The mark inserted between the kept head and tail of a truncated body.
@@ -95,7 +92,12 @@ pub fn outline_header(
 /// `retrieve` is the runnable `ai-history get …` command that prints exactly
 /// those turns back (`--from-turn`/`--to-turn`), so the dropped range is
 /// always recoverable — never a `--turns` count, which counts from the end.
-pub fn budget_placeholder(first_turn: usize, last_turn: usize, chars: usize, retrieve: &str) -> String {
+pub fn budget_placeholder(
+    first_turn: usize,
+    last_turn: usize,
+    chars: usize,
+    retrieve: &str,
+) -> String {
     format!("[轮 {first_turn}–{last_turn} 未显示 · 共 {chars} 字符 · 取回：{retrieve}]")
 }
 
@@ -122,28 +124,22 @@ pub fn budget_trim_line(turn: usize, omitted_chars: usize, retrieve: &str) -> St
     format!("[轮 {turn} 仅显示最后一条消息（省略 {omitted_chars} 字符）· 取回：{retrieve}]")
 }
 
-/// One `--outline` line. `ts` is omitted when the session has none, the tools
-/// segment when the turn called none. `user_preview` / `assistant_preview`
-/// are `None` when `--kind` hides that side; an empty string becomes `-`.
-pub fn outline_line(
-    number: usize,
-    ts: Option<&str>,
-    user_chars: usize,
-    assistant_messages: usize,
-    assistant_chars: usize,
-    tools: &[(String, usize)],
-    user_preview: Option<&str>,
-    assistant_preview: Option<&str>,
-) -> String {
+/// Show the turn statistics and a preview for each visible role.
+pub fn outline_line(row: &super::turn::OutlineRow, roles: super::RoleFilter) -> String {
+    let user_preview = roles.user.then_some(row.user_preview.as_str());
+    let assistant_preview = roles.assistant.then_some(row.assistant_preview.as_str());
     let mut parts: Vec<String> = Vec::new();
-    if let Some(ts) = ts.filter(|ts| !ts.is_empty()) {
+    if let Some(ts) = row.ts.as_deref().filter(|ts| !ts.is_empty()) {
         parts.push(ts.to_string());
     }
-    parts.push(format!("user {user_chars}"));
-    parts.push(format!("ai {assistant_messages}条/{assistant_chars}"));
-    if !tools.is_empty() {
+    parts.push(format!("user {}", row.user_chars));
+    parts.push(format!(
+        "ai {}条/{}",
+        row.assistant_messages, row.assistant_chars
+    ));
+    if !row.tools.is_empty() {
         parts.push(
-            tools
+            row.tools
                 .iter()
                 .map(|(name, count)| format!("{name}×{count}"))
                 .collect::<Vec<_>>()
@@ -158,19 +154,15 @@ pub fn outline_line(
         (Some(user), None) => {
             parts.push(format!("U: {}", if user.is_empty() { "-" } else { user }))
         }
-        (None, Some(ai)) => {
-            parts.push(format!("A: {}", if ai.is_empty() { "-" } else { ai }))
-        }
+        (None, Some(ai)) => parts.push(format!("A: {}", if ai.is_empty() { "-" } else { ai })),
         (None, None) => parts.push("-".into()),
     }
-    format!("[{number}] {}", parts.join(SEP))
+    format!("[{}] {}", row.number, parts.join(SEP))
 }
 
 /// How to open an occurrence returned by `search`.
 pub fn expand_hint(target: &str, position: &str) -> String {
-    format!(
-        "└ 展开：ai-history get {target} --at {position} -C {SEARCH_CONTEXT_RECORDS}"
-    )
+    format!("└ 展开：ai-history get {target} --at {position} -C {SEARCH_CONTEXT_RECORDS}")
 }
 
 /// Header line of one `search` result block, and the value of its `context`
