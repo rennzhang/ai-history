@@ -511,12 +511,7 @@ impl<'a> SessionFields<'a> {
             }
         }
 
-        // Resume command required check
-        if params.require_resume_cmd && fields.get(&Field::ResumeCmd).is_none_or(|v| v.is_empty()) {
-            return false;
-        }
-
-        true
+        !params.require_resume_cmd || fields.get(&Field::ResumeCmd).is_some_and(|v| !v.is_empty())
     }
 }
 
